@@ -217,9 +217,10 @@ class UpdateManager:
     def _prune_backups(self, current):
         try:
             days = int(os.getenv("BACKUP_RETENTION_DAYS", "0"))
-            if days <= 0:
+            budget = max(0, int(os.getenv("MAX_BACKUP_STORAGE_MIB", "0"))) * 1024**2
+            if days <= 0 and not budget:
                 return
-            cutoff = time.time() - days * 86400
+            cutoff = time.time() - days * 86400 if days > 0 else 0
             valid = []
             for path in current.parent.iterdir():
                 if not _BACKUP_NAME.fullmatch(path.name) or path.is_symlink() or not path.is_file():
@@ -230,14 +231,18 @@ class UpdateManager:
                             continue
                         manifest = json.loads(archive.read("manifest.json"))
                     if isinstance(manifest, dict) and manifest.get("schema") == 1:
-                        valid.append((path.stat().st_mtime, path))
+                        stat = path.stat()
+                        valid.append((stat.st_mtime, path, stat.st_size))
                 except (OSError, KeyError, ValueError, zipfile.BadZipFile):
                     continue
             # Keep at least three valid StreamVault snapshots, including the one
             # just created. Foreign archives and symlinks are administrator-owned.
-            for modified, path in sorted(valid, reverse=True)[3:]:
-                if modified < cutoff and path != current:
+            used = sum(size for _, _, size in valid)
+            previous = sorted(item for item in valid if item[1] != current)
+            for modified, path, size in previous[:-2]:
+                if modified < cutoff or (budget and used > budget):
                     path.unlink(missing_ok=True)
+                    used -= size
         except (OSError, ValueError):
             logger.warning("Backup retention could not finish")
 

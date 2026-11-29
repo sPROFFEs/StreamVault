@@ -99,6 +99,34 @@ with protect_cache(sys.argv[1]):
     assert maintenance.cleanup_cache([relative])["deleted"] == [relative]
 
 
+def test_automatic_cache_cleanup_defers_to_playback_in_another_process(cache, tmp_path, monkeypatch):
+    monkeypatch.setattr(maintenance.settings, 'DATA_ROOT', str(tmp_path))
+    old = cache_file(cache, age=8 * 86400)
+    script = """
+import sys
+from services.media_work import active_playback_conversion
+with active_playback_conversion():
+    print('ready', flush=True)
+    sys.stdin.read()
+"""
+    core = Path(maintenance.__file__).resolve().parents[1]
+    with subprocess.Popen(
+        [sys.executable, '-c', script], cwd=core, env={**os.environ, 'DATA_ROOT': str(tmp_path)},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as worker:
+        try:
+            assert select.select([worker.stdout], [], [], 10)[0]
+            assert worker.stdout.readline().strip() == 'ready'
+            assert maintenance.maintain_idle_cache() is None
+            assert old.exists()
+        finally:
+            worker.kill()
+            worker.communicate(timeout=10)
+
+    assert maintenance.maintain_idle_cache()['freed_bytes'] == 16
+    assert not old.exists()
+
+
 def test_low_disk_space_reclaims_oldest_idle_copy_only(cache, monkeypatch):
     old = cache_file(cache, age=7200, size=100)
     newer = cache_file(cache, 'b' * 64 + '.mp4', age=3600, size=100)
@@ -106,6 +134,52 @@ def test_low_disk_space_reclaims_oldest_idle_copy_only(cache, monkeypatch):
     result = maintenance.maintain_cache(required_bytes=100)
     assert result['freed_bytes'] == 100
     assert not old.exists() and newer.exists()
+
+
+def test_subtitle_cache_quota_reclaims_only_its_own_idle_files(cache, monkeypatch):
+    monkeypatch.setattr(maintenance.settings, 'MAX_SUBTITLE_CACHE_MIB', 1)
+    remux = cache_file(cache, age=10800)
+    subtitle = cache / 'subtitles' / ('a' * 64 + '.vtt')
+    subtitle.parent.mkdir()
+    subtitle.write_bytes(b'x' * 900_000)
+    os.utime(subtitle, (time.time() - 7200, time.time() - 7200))
+
+    result = maintenance.maintain_cache(required_bytes=200_000, cache_group='subtitles')
+
+    assert result['deleted'] == [subtitle.relative_to(cache).as_posix()]
+    assert remux.exists()
+
+
+def test_unavailable_subtitle_space_does_not_evict_remuxes(cache, monkeypatch):
+    monkeypatch.setattr(maintenance.settings, 'MAX_SUBTITLE_CACHE_MIB', 1)
+    monkeypatch.setattr(maintenance, 'cache_limit_bytes', lambda: 1_100_000)
+    remux = cache_file(cache, age=10800, size=100_001)
+    subtitle = cache / 'subtitles' / ('a' * 64 + '.vtt')
+    subtitle.parent.mkdir()
+    subtitle.write_bytes(b'x' * 900_000)
+
+    with maintenance.protect_cache(subtitle):
+        assert not maintenance.reserve_cache_space(200_000, 'subtitles')
+
+    assert remux.exists()
+
+
+def test_cache_group_reservations_obey_both_group_and_total_limits(cache, tmp_path, monkeypatch):
+    from services import storage_policy
+    from services.storage_reservations import reserve_space, reservation_totals
+
+    monkeypatch.setattr(maintenance.settings, 'DATA_ROOT', str(tmp_path))
+    monkeypatch.setattr(maintenance.settings, 'MAX_SUBTITLE_CACHE_MIB', 1)
+    monkeypatch.setattr(storage_policy, 'cache_limit_bytes', lambda: 1_300_000)
+    with reserve_space(cache, 'subtitles', 750_000):
+        with pytest.raises(ValueError, match='Subtitle cache quota'):
+            with reserve_space(cache, 'subtitles', 350_000):
+                pass
+        with pytest.raises(ValueError, match='Playback cache quota'):
+            with reserve_space(cache, 'remux', 600_000):
+                pass
+        with reserve_space(cache, 'remux', 500_000):
+            assert reservation_totals(cache)['cache'] == 1_250_000
 
 
 def test_abandoned_conversion_outputs_are_reclaimed_but_live_writer_is_protected(cache):

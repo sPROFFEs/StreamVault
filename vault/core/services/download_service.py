@@ -79,8 +79,9 @@ class DownloadService(PersistentTransfers):
         }
 
     async def _transfer(self, job, reservation):
+        priority = ['nice', '-n', '10'] if shutil.which('nice') else []
         process = await asyncio.create_subprocess_exec(
-            sys.executable, str(_WORKER), stdin=asyncio.subprocess.PIPE,
+            *priority, sys.executable, str(_WORKER), stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             start_new_session=True,
             pass_fds=(job._claim_fd, reservation.fd),

@@ -209,9 +209,12 @@ Configure these in `vault/.env`:
 | --- | --- | --- |
 | `MIN_FREE_DISK_GB` | `2` | Physical disk reserve for databases, logs and playback; separate from the download quota |
 | `MAX_CACHE_SIZE_GB` | `100` | Maximum playback/cache storage, independent of the shared-download quota |
+| `MAX_REMUX_CACHE_MIB` | `0` | Optional ceiling for regenerable video copies within the total playback cache limit. Use 0 for the total limit only. |
+| `MAX_SUBTITLE_CACHE_MIB` | `0` | Optional ceiling for extracted subtitles within the total playback cache limit. Use 0 for the total limit only. |
 | `STORAGE_PROFILE` | `balanced` | `minimal` caps the cache at 10 GiB and 24 hours and disables automatic full copies. `performance` retains idle copies for at least 336 hours within the configured quota. |
 | `ABANDONED_DOWNLOAD_TTL_HOURS` | `1` | Minimum age before a marked inactive transfer can appear in the storage cleaner |
-| `BACKUP_RETENTION_DAYS` | `0` | Prune older StreamVault backups after a successful backup. A value of 0 preserves every archive. |
+| `BACKUP_RETENTION_DAYS` | `0` | Prune older StreamVault backups after a successful backup. Use 0 to disable age-based pruning. |
+| `MAX_BACKUP_STORAGE_MIB` | `0` | Optional budget for managed update backups. Use 0 to disable size-based pruning. Both backup policies preserve the three most recent valid snapshots. |
 | `PLAYBACK_CACHE_RETENTION_HOURS` | `168` | Expire unused playback copies after seven days |
 | `AUTO_CACHE_ON_WATCH` | `true` | Prepare a seekable copy after meaningful converted playback closes; disable to save disk/CPU |
 | `MAX_LIVE_REMUXES` | `2` | Concurrent live conversions per core process; consider `1` on a small server |
@@ -222,6 +225,11 @@ writers also check while running. A job stops with a disk-space error when a
 check detects that the reserve has been reached. Torrent files allocate as
 pieces arrive rather than reserving a season's full disk space before transfer.
 Completed media is never automatically deleted to create space.
+
+Scheduled cache cleanup and background conversion defer while a live conversion
+holds the shared playback lock. HTTP download workers and their FFmpeg children
+run with lower CPU scheduling priority. A new playback can still start when a
+maintenance pass was already admitted.
 
 The server keeps queued download IDs and partial files across restarts. Use
 **Downloads → Resume** on a compatible failed or interrupted download to retry

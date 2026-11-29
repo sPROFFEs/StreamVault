@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     
     # Streaming Settings
     MAX_CACHE_SIZE_GB: int = 100  # Maximum cache storage in GB
+    MAX_REMUX_CACHE_MIB: int = Field(0, ge=0)
+    MAX_SUBTITLE_CACHE_MIB: int = Field(0, ge=0)
     STORAGE_PROFILE: Literal["minimal", "balanced", "performance"] = "balanced"
     ABANDONED_DOWNLOAD_TTL_HOURS: int = Field(1, ge=1, le=8760)
     DEFAULT_QUALITY: str = "1080p"  # Default streaming quality

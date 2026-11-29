@@ -97,7 +97,12 @@ SQLite del actualizador sirve para recuperación si se dañan esos datos.
 Los locks de mantenimiento se liberan al cerrar el proceso.
 
 La aceleración VAAPI, QSV o NVENC es optativa. El software sigue como valor
-predeterminado. El uso real de GPU, mapeo HDR a SDR, HLS adaptativo cuando el
-hardware o la red lo justifiquen y la latencia sobre conexiones WAN siguen
-como verificaciones o mejoras de una futura entrega. La [guía de instalación](SETUP.md#deploying-and-monitoring-the-updated-services)
-documenta las variables y el monitor operativo.
+predeterminado. Al convertir vídeo PQ o HLG a H.264, se remapea a SDR BT.709.
+La copia directa de HEVC conserva las señales HDR. La limpieza programada y las
+copias de caché aplazan su inicio durante conversiones en vivo, y los procesos
+de descarga HTTP tienen menor prioridad de CPU. Las cuotas opcionales para
+remux, subtítulos y backups se documentan en la [guía de instalación](SETUP.md#playback-performance-and-storage-maintenance).
+
+El HLS adaptativo sigue condicionado a que las mediciones justifiquen generar
+variantes en el servidor. Validar la GPU física y la latencia sobre conexiones
+WAN en la instalación de destino.

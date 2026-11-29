@@ -10,6 +10,7 @@ from config import settings
 
 POLICY_DIR = Path(settings.DATA_ROOT) / "config"
 POLICY_FILE = POLICY_DIR / "storage_policy.json"
+CACHE_GROUPS = ("remux", "subtitles")
 
 
 def _default_quota_gb() -> int:
@@ -22,6 +23,19 @@ def cache_limit_bytes() -> int:
     if settings.STORAGE_PROFILE == "minimal":
         limit = min(limit, 10)
     return int(limit * 1024**3)
+
+
+def cache_group_limit_bytes(group):
+    if group == "remux":
+        return settings.MAX_REMUX_CACHE_MIB * 1024**2
+    if group == "subtitles":
+        return settings.MAX_SUBTITLE_CACHE_MIB * 1024**2
+    return 0
+
+
+def cache_group_size_bytes(root, group, *, max_age=5):
+    folder = Path(root) / group
+    return 0 if folder.is_symlink() else get_path_size_bytes(str(folder), max_age=max_age)
 
 
 def cache_retention_hours() -> float:

@@ -14,7 +14,11 @@ import time
 from fastapi.responses import FileResponse
 
 from config import settings
-from services.storage_policy import cache_limit_bytes, cache_retention_hours, disk_free_bytes, get_path_size_bytes, invalidate_path_size
+from services.media_work import idle_cache_work
+from services.storage_policy import (
+    CACHE_GROUPS, cache_group_limit_bytes, cache_group_size_bytes, cache_limit_bytes,
+    cache_retention_hours, disk_free_bytes, get_path_size_bytes, invalidate_path_size,
+)
 from services.admin_download_library import _human_size
 
 logger = logging.getLogger(__name__)
@@ -152,9 +156,11 @@ def cache_inventory() -> dict:
             "total_bytes_label": _human_size(reclaimable)}
 
 
-def cleanup_cache(paths=None) -> dict:
+def cleanup_cache(paths=None, *, inventory=None) -> dict:
     root = Path(settings.MEDIA_STORAGE_PATH).resolve()
-    allowed = {item['relative_path']: item for item in cache_inventory()['items']}
+    if inventory is None:
+        inventory = cache_inventory()
+    allowed = dict.fromkeys(item['relative_path'] for item in inventory['items'])
     selected = list(allowed) if paths is None else list(dict.fromkeys(paths))
     deleted, errors, freed = [], [], 0
     for relative in selected:
@@ -178,30 +184,67 @@ def cleanup_cache(paths=None) -> dict:
     return {"deleted": deleted, "errors": errors, "freed_bytes": freed}
 
 
-def maintain_cache(required_bytes=0) -> dict:
+def maintain_cache(required_bytes=0, cache_group=None) -> dict:
     """Expire old copies, then reclaim LRU idle copies only under disk pressure."""
     root = Path(settings.MEDIA_STORAGE_PATH)
     inventory = cache_inventory()
     used, free = inventory['used_bytes'], disk_free_bytes(root)
     limit = cache_limit_bytes()
     reserve = int(settings.MIN_FREE_DISK_GB * 1024**3)
-    estimated, selected = 0, []
+    estimated, selected = 0, set()
+    limits = {group: group_limit for group in CACHE_GROUPS if (group_limit := cache_group_limit_bytes(group))}
+    grouped = {group: cache_group_size_bytes(root, group, max_age=0) for group in limits}
+    if cache_group in grouped:
+        grouped[cache_group] += required_bytes
     now = time.time()
+    retention = cache_retention_hours() * 3600
     for item in inventory['items']:
-        expired = (item['kind'] == 'cache_temporary' or
-                   now - item['modified_at'] >= cache_retention_hours() * 3600)
-        if not expired and used - estimated + required_bytes <= limit and free + estimated - required_bytes >= reserve:
+        path = item['relative_path']
+        group = path.split('/', 1)[0]
+        expired = item['kind'] == 'cache_temporary' or now - item['modified_at'] >= retention
+        if expired or (group in limits and grouped[group] > limits[group]):
+            selected.add(path)
+            estimated += item['size_bytes']
+            if group in grouped:
+                grouped[group] -= item['size_bytes']
+    if cache_group in grouped and grouped[cache_group] > limits[cache_group]:
+        # Evicting copies from other groups cannot make this request fit.
+        required_bytes = 0
+    for item in inventory['items']:
+        if used - estimated + required_bytes <= limit and free + estimated - required_bytes >= reserve:
+            break
+        path = item['relative_path']
+        if path in selected:
             continue
-        selected.append(item['relative_path'])
+        selected.add(path)
         estimated += item['size_bytes']
-    return cleanup_cache(selected) if selected else {"deleted": [], "errors": [], "freed_bytes": 0}
+    paths = [item['relative_path'] for item in inventory['items'] if item['relative_path'] in selected]
+    return cleanup_cache(paths, inventory=inventory) if paths else {"deleted": [], "errors": [], "freed_bytes": 0}
 
 
-def reserve_cache_space(required_bytes) -> bool:
-    maintain_cache(required_bytes)
+def reserve_cache_space(required_bytes, cache_group) -> bool:
+    group_limit = cache_group_limit_bytes(cache_group)
+    if required_bytes > cache_limit_bytes() or (group_limit and required_bytes > group_limit):
+        return False
     root = settings.MEDIA_STORAGE_PATH
-    return (get_path_size_bytes(root) + required_bytes <= cache_limit_bytes()
-            and disk_free_bytes(root) - required_bytes >= int(settings.MIN_FREE_DISK_GB * 1024**3))
+    reserve = int(settings.MIN_FREE_DISK_GB * 1024**3)
+
+    def fits():
+        return (get_path_size_bytes(root) + required_bytes <= cache_limit_bytes()
+                and disk_free_bytes(root) - required_bytes >= reserve
+                and (not group_limit or cache_group_size_bytes(root, cache_group, max_age=0) + required_bytes <= group_limit))
+
+    if fits():
+        return True
+    maintain_cache(required_bytes, cache_group)
+    return fits()
+
+
+def maintain_idle_cache():
+    with idle_cache_work() as available:
+        if available:
+            return maintain_cache()
+    return None
 
 
 async def background_loop():
@@ -209,8 +252,8 @@ async def background_loop():
     await asyncio.sleep(60)
     while True:
         try:
-            result = await asyncio.to_thread(maintain_cache)
-            if result['deleted']:
+            result = await asyncio.to_thread(maintain_idle_cache)
+            if result and result['deleted']:
                 logger.info("Reclaimed %d bytes of idle playback cache", result['freed_bytes'])
         except Exception:
             logger.exception("Playback cache maintenance failed")

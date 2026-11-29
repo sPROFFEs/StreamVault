@@ -1,6 +1,7 @@
 """Exercise real media tools when available, using only generated local data."""
 import asyncio
 import hashlib
+import json
 import os
 import shutil
 import socket
@@ -137,6 +138,39 @@ def test_hevc_capable_client_can_play_mkv_without_reencoding_video(tmp_path, mon
     assert 2.9 <= tracks["duration_seconds"] <= 3.2
     normal = downloads._remux_cache_path(source, "0:a:0?")
     assert downloads._remux_cache_path(source, "0:a:0?", hevc=True) != normal
+
+
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='FFmpeg tools required')
+@pytest.mark.parametrize('transfer', ['smpte2084', 'arib-std-b67'])
+def test_live_hdr_conversion_outputs_sdr_for_incompatible_clients(tmp_path, monkeypatch, transfer):
+    source = tmp_path / 'sample.mkv'
+    subprocess.run([
+        'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=24',
+        '-t', '1', '-an', '-c:v', 'libx265', '-pix_fmt', 'yuv420p10le',
+        '-x265-params', f'pools=1:frame-threads=1:log-level=error:colorprim=bt2020:transfer={transfer}:colormatrix=bt2020nc',
+        str(source),
+    ], check=True, capture_output=True, timeout=15)
+    monkeypatch.setattr(downloads.settings, 'DOWNLOADS_ROOT', str(tmp_path))
+    monkeypatch.setattr(downloads.settings, 'MEDIA_STORAGE_PATH', str(tmp_path / 'cache'))
+    monkeypatch.setattr(downloads, '_ensure_background_remux', lambda *_: None)
+    assert downloads._probe_media_tracks(source)['video_color_transfer'] == transfer
+
+    async def stream():
+        response = await downloads.remux_downloaded_media(source.name, start=0, force_stream=True)
+        return b''.join([chunk async for chunk in response.body_iterator])
+
+    output = tmp_path / 'sdr.mp4'
+    output.write_bytes(asyncio.run(stream()))
+    result = subprocess.run([
+        'ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+        'stream=codec_name,pix_fmt,color_space,color_transfer,color_primaries', '-of', 'json', str(output),
+    ], check=True, capture_output=True, timeout=10)
+    assert json.loads(result.stdout)['streams'] == [{
+        'codec_name': 'h264', 'pix_fmt': 'yuv420p', 'color_space': 'bt709',
+        'color_transfer': 'bt709', 'color_primaries': 'bt709',
+    }]
+    subprocess.run(['ffmpeg', '-v', 'error', '-i', str(output), '-f', 'null', '-'],
+                   check=True, capture_output=True, timeout=10)
 
 
 def _bencode(value):

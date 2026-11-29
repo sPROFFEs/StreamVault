@@ -82,7 +82,7 @@ def reservation_totals(path):
     totals = {"downloads": 0, "cache": 0}
     with _transaction(directory) as db:
         for category, remaining, _ in _live_rows(db, directory, device):
-            totals[category] += remaining
+            totals["downloads" if category == "downloads" else "cache"] += remaining
     return totals
 
 
@@ -94,7 +94,7 @@ def active_download_job_ids(path):
 
 class DiskReservation:
     def __init__(self, path, category, job_id):
-        if category not in {"downloads", "cache"}:
+        if category not in {"downloads", "cache", *policy.CACHE_GROUPS}:
             raise ValueError("Unknown storage category")
         self.path = Path(path)
         self.category = category
@@ -114,14 +114,22 @@ class DiskReservation:
             others = list(_live_rows(db, self.directory, self.device, self.token))
             physical_reserve = int(settings.MIN_FREE_DISK_GB * 1024**3)
             growing = self.remaining is None or remaining > self.remaining
-            usage = policy.get_path_size_bytes(str(self.path), max_age=0 if growing else 5)
             if policy.disk_free_bytes(self.path) - remaining - sum(size for _, size, _ in others) < physical_reserve:
                 raise ValueError("Insufficient disk space. The server's free disk reserve must be preserved.")
-            quota = (policy.get_global_download_quota_gb() * 1024**3 if self.category == "downloads"
-                     else policy.cache_limit_bytes())
-            promised = sum(size for category, size, _ in others if category == self.category)
+            download = self.category == "downloads"
+            max_age = 0 if growing else 5
+            quota = policy.get_global_download_quota_gb() * 1024**3 if download else policy.cache_limit_bytes()
+            usage = policy.get_path_size_bytes(str(self.path), max_age=max_age)
+            promised = sum(size for category, size, _ in others if (category == "downloads") == download)
             if usage + promised + remaining > quota:
-                raise ValueError("Download quota exceeded." if self.category == "downloads" else "Playback cache quota exceeded.")
+                raise ValueError("Download quota exceeded." if download else "Playback cache quota exceeded.")
+            group_limit = policy.cache_group_limit_bytes(self.category)
+            if group_limit:
+                group_usage = policy.cache_group_size_bytes(self.path, self.category, max_age=0)
+                group_promised = sum(size for category, size, _ in others if category == self.category)
+                if group_usage + group_promised + remaining > group_limit:
+                    label = "Subtitle" if self.category == "subtitles" else "Remux"
+                    raise ValueError(f"{label} cache quota exceeded.")
             db.execute("INSERT OR REPLACE INTO reservations(token,device,category,remaining,job_id) VALUES (?,?,?,?,?)",
                        (self.token, self.device, self.category, remaining, self.job_id))
         self.remaining = remaining

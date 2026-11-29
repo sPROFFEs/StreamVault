@@ -14,7 +14,7 @@ Endpoints:
 """
 
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from fractions import Fraction
 from functools import lru_cache
 from hashlib import sha256
@@ -37,7 +37,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from services.download_service import DownloadService
-from services.video_encoding import hardware_h264
+from services.video_encoding import HDR_TRANSFERS, LIVE_DOWNSCALE, SDR_COLOR_ARGS, hardware_h264, sdr_tonemap_filter
 from services.torrent_service import torrent_service
 from services.download_client import downloader_client
 from services.download_limits import stop_process
@@ -49,6 +49,7 @@ from services.storage_maintenance import PlaybackFileResponse, protect_cache, re
 from services.storage_reservations import reserve_space_async
 from services.media_index import get_index
 from services.media_response import media_file_response
+from services.media_work import active_playback_conversion, idle_cache_work
 from services.subtitle_content import subtitle_bytes_to_vtt as _subtitle_bytes_to_vtt, download_subtitle, MAX_SUBTITLE_BYTES, SubtitleTooLarge
 from services.media_library import (
     find_matching_media,
@@ -616,7 +617,7 @@ def _media_probe_lock(identity):
 
 
 _media_probe_slots = threading.BoundedSemaphore(4)
-_MEDIA_PROBE_VERSION = 1
+_MEDIA_PROBE_VERSION = 2
 
 
 @lru_cache(maxsize=256)
@@ -630,7 +631,8 @@ def _cached_media_tracks(media_path: str, size: int, mtime_ns: int, ctime_ns: in
                     "ffprobe", "-v", "error",
                     "-show_entries", (
                         "format=duration:stream=index,codec_type,codec_name,pix_fmt,width,height,"
-                        "profile,level,bit_rate,avg_frame_rate,codec_tag_string,color_transfer:stream_tags=language,title"
+                        "profile,level,bit_rate,avg_frame_rate,codec_tag_string,"
+                        "color_transfer,color_primaries,color_space:stream_tags=language,title"
                     ),
                     "-of", "json", str(media_path),
                 ],
@@ -668,6 +670,8 @@ def _cached_media_tracks(media_path: str, size: int, mtime_ns: int, ctime_ns: in
             tracks["video_width"] = stream.get("width", 0)
             tracks["video_height"] = stream.get("height", 0)
             tracks["video_tag"] = stream.get("codec_tag_string", "")
+            for field in ('color_transfer', 'color_primaries', 'color_space'):
+                tracks[f'video_{field}'] = stream.get(field)
             if item["codec"] == "hevc":
                 tracks["hevc"] = _hevc_configuration(stream, size, duration)
     return tracks
@@ -776,11 +780,13 @@ async def _playable_path(path: str) -> Path:
     return media_path
 
 
-def _remux_cache_path(media_path: Path, audio_map: str, *, hevc: bool = False) -> Path:
+def _remux_cache_path(media_path: Path, audio_map: str, *, hevc: bool = False, hdr: bool = False) -> Path:
     stat = media_path.stat()
     fingerprint = f"v3|{media_path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{audio_map}"
     if hevc:
         fingerprint += "|hevc"
+    elif hdr:
+        fingerprint += "|hdr-to-sdr"
     return Path(settings.MEDIA_STORAGE_PATH) / "remux" / f"{sha256(fingerprint.encode()).hexdigest()}.mp4"
 
 
@@ -812,7 +818,7 @@ async def prepare_local_playback(path: str, audio: Optional[int] = None,
     if not (default_audio and audio_ok and (native_mp4 or native_webm)):
         if not shutil.which("ffmpeg"):
             raise HTTPException(503, "FFmpeg is required for this file")
-        cached = _remux_cache_path(media_path, audio_map, hevc=hevc)
+        cached = _remux_cache_path(media_path, audio_map, hevc=hevc, hdr=tracks.get('video_color_transfer') in HDR_TRANSFERS)
         url = f"/api/downloads/files/remux?path={quote(path)}"
         if audio is not None:
             url += f"&audio={audio}"
@@ -915,9 +921,9 @@ async def _extract_embedded_subtitle(media_path, stream, cached):
         resources.enter_context(protect_cache(cached, temporary))
         try:
             required = 2 * MAX_SUBTITLE_BYTES
-            if not await asyncio.to_thread(reserve_cache_space, required):
+            if not await asyncio.to_thread(reserve_cache_space, required, "subtitles"):
                 raise HTTPException(507, 'Insufficient disk space for subtitles')
-            await resources.enter_async_context(reserve_space_async(settings.MEDIA_STORAGE_PATH, "cache", required))
+            await resources.enter_async_context(reserve_space_async(settings.MEDIA_STORAGE_PATH, "subtitles", required))
             priority = ['nice', '-n', '10'] if shutil.which('nice') else []
             process = await asyncio.create_subprocess_exec(
                 *priority, 'ffmpeg', '-nostdin', '-v', 'error', '-threads', '1', '-i', str(media_path),
@@ -973,7 +979,7 @@ async def remux_downloaded_media(
     tracks = await asyncio.to_thread(_probe_media_tracks, media_path)
     audio_map = _audio_map(tracks, audio)
     hevc = hevc and bool(tracks.get("hevc"))
-    cached = _remux_cache_path(media_path, audio_map, hevc=hevc)
+    cached = _remux_cache_path(media_path, audio_map, hevc=hevc, hdr=tracks.get('video_color_transfer') in HDR_TRANSFERS)
 
     # Mode 1: cached file exists → serve it (full seeking via Range requests).
     try:
@@ -1010,6 +1016,7 @@ async def remux_downloaded_media(
     if not _active_live_remuxes:
         _live_remux_finished = asyncio.Event()
     _active_live_remuxes += 1
+    resources = ExitStack()
     playback_event("conversion_starts")
     process = None
     bytes_sent = 0
@@ -1021,6 +1028,7 @@ async def remux_downloaded_media(
         try:
             await stop_process(process)
         finally:
+            resources.close()
             _active_live_remuxes -= 1
             if not _active_live_remuxes:
                 _live_remux_finished.set()
@@ -1031,6 +1039,7 @@ async def remux_downloaded_media(
 
     # A cache build started after a previous viewing must yield to this one.
     try:
+        resources.enter_context(active_playback_conversion())
         task = _active_background_remux
         if task is not None:
             if not task.cancelling():
@@ -1058,7 +1067,8 @@ async def remux_downloaded_media(
         backend, device = settings.VIDEO_ENCODER, settings.VIDEO_RENDER_DEVICE
         config = None
         if not (hevc or _browser_h264(tracks)) and time.monotonic() >= _hardware_cooldown.get((backend, device), 0):
-            config = hardware_h264(backend, device, downscale=_needs_live_downscale(tracks))
+            config = hardware_h264(backend, device, downscale=_needs_live_downscale(tracks),
+                                   tonemap=sdr_tonemap_filter(tracks))
         chunk = b""
         if config:
             try:
@@ -1151,10 +1161,17 @@ def _encoding_args(tracks: dict, audio_map: str, *, live: bool = False, hevc: bo
     ]
     if hevc:
         video += ["-tag:v", "hvc1"]
-    if live and not copy_video:
-        video += ["-tune", "zerolatency", "-maxrate", "6M", "-bufsize", "6M"]
-        if _needs_live_downscale(tracks):
-            video += ["-vf", "scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2"]
+    if not copy_video:
+        filters = []
+        if live:
+            video += ["-tune", "zerolatency", "-maxrate", "6M", "-bufsize", "6M"]
+            if _needs_live_downscale(tracks):
+                filters.append(LIVE_DOWNSCALE)
+        if tonemap := sdr_tonemap_filter(tracks):
+            filters.append(tonemap + ',format=yuv420p')
+            video.extend(SDR_COLOR_ARGS)
+        if filters:
+            video += ['-vf', ','.join(filters)]
     return video + _audio_encoding_args(tracks, audio_map)
 
 
@@ -1170,7 +1187,9 @@ def _audio_encoding_args(tracks, audio_map):
 
 
 def _browser_h264(tracks: dict) -> bool:
-    return tracks.get('video_codec') == 'h264' and tracks.get('video_pixel_format', '') in {'', 'yuv420p', 'yuvj420p'}
+    return (tracks.get('video_codec') == 'h264'
+            and tracks.get('video_pixel_format', '') in {'', 'yuv420p', 'yuvj420p'}
+            and tracks.get('video_color_transfer') not in HDR_TRANSFERS)
 
 
 def _ensure_background_remux(media_path: Path, audio_map: str, cached: Path, hevc: bool = False) -> None:
@@ -1204,7 +1223,9 @@ async def _run_background_remux(media_path: Path, audio_map: str, cached: Path, 
                 break
         _active_background_remux = asyncio.current_task()
         try:
-            await _build_remux_cache(media_path, audio_map, cached, hevc)
+            with idle_cache_work() as available:
+                if available:
+                    await _build_remux_cache(media_path, audio_map, cached, hevc)
         finally:
             _active_background_remux = None
 
@@ -1220,11 +1241,11 @@ async def _build_remux_cache(media_path: Path, audio_map: str, cached: Path, hev
         cached.parent.mkdir(parents=True, exist_ok=True)
         # A faststart copy temporarily needs another file's worth of space.
         required = media_path.stat().st_size * 2
-        if not await asyncio.to_thread(reserve_cache_space, required):
+        if not await asyncio.to_thread(reserve_cache_space, required, "remux"):
             logger.info("Skipping remux cache: insufficient cache space")
             return
         reservation = await resources.enter_async_context(
-            reserve_space_async(settings.MEDIA_STORAGE_PATH, "cache", required)
+            reserve_space_async(settings.MEDIA_STORAGE_PATH, "remux", required)
         )
         tracks = await asyncio.to_thread(_probe_media_tracks, media_path)
         priority = ["nice", "-n", "10"] if shutil.which("nice") else []

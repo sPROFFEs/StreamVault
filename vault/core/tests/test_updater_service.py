@@ -2,6 +2,7 @@
 import subprocess
 import os
 import time
+import zipfile
 
 import pytest
 
@@ -49,6 +50,24 @@ def test_backup_retention_keeps_three_recent_archives_and_unmanaged_files(checko
     monkeypatch.setenv("BACKUP_RETENTION_DAYS", "30")
     new = manager.backup()["name"]
     assert {item["name"] for item in manager.backups()} == {new, *backups[2:], "copied-manually.zip"}
+
+
+def test_backup_quota_prunes_oldest_but_keeps_three_managed_archives(checkout, monkeypatch):
+    manager, _, _ = checkout
+    folder = manager.directory / 'backups'
+    monkeypatch.setenv('BACKUP_RETENTION_DAYS', '0')
+    monkeypatch.setenv('MAX_BACKUP_STORAGE_MIB', '0')
+    backups = [manager.backup()['name'] for _ in range(4)]
+    now = time.time() - 300
+    for offset, name in enumerate(backups):
+        with zipfile.ZipFile(folder / name, 'a') as archive:
+            archive.writestr('fixture', b'x' * 700_000)
+        os.utime(folder / name, (now + offset, now + offset))
+    (folder / 'copied-manually.zip').touch()
+
+    monkeypatch.setenv('MAX_BACKUP_STORAGE_MIB', '1')
+    new = manager.backup()['name']
+    assert {item['name'] for item in manager.backups()} == {new, *backups[2:], 'copied-manually.zip'}
 
 
 def test_uses_configured_tracking_remote_and_full_commit(checkout):
