@@ -4,6 +4,8 @@
 .anime-search input { flex: 1; min-width: 0; }
 .anime-filters, .anime-links { display: flex; flex-wrap: wrap; gap: 8px; }
 .anime-filters [aria-pressed="true"] { color: var(--text); box-shadow: inset 0 -2px var(--accent); }
+.anime-card-item { display: grid; align-content: start; gap: 6px; min-width: 0; }
+.anime-card-item > a { justify-self: start; white-space: normal; }
 .anime-card { min-width: 0; text-align: left; }
 .anime-card__art, .anime-detail__art { display: grid; place-items: center; aspect-ratio: 2 / 3; overflow: hidden; background: var(--surface2); }
 .anime-card__art :is(img, span), .anime-detail__art :is(img, span) { width: 100%; height: 100%; }

@@ -1,7 +1,9 @@
 import asyncio
 from collections import OrderedDict
 from datetime import date
+import re
 import time
+import unicodedata
 
 import httpx
 from bs4 import BeautifulSoup
@@ -17,6 +19,17 @@ _DETAIL = f"""query ($id: Int!) {{ Media(id: $id, type: ANIME, isAdult: false) {
     {_FIELDS} description(asHtml: false) genres trailer {{ id site }}
     externalLinks {{ site url type }} siteUrl
 }} }}"""
+_ENMA_BY_MAL = """query ($malId: Int!) {
+    Media(idMal: $malId, type: ANIME, isAdult: false) { id title { english romaji native } }
+}"""
+
+
+def _enma_url(anilist_id, title):
+    if type(anilist_id) is not int or anilist_id <= 0:
+        return None
+    text = unicodedata.normalize("NFKD", (title or "").replace("'", "").replace("’", ""))
+    slug = re.sub(r"[^a-z0-9]+", "-", text.encode("ascii", "ignore").decode().lower()).strip("-")
+    return f"https://www.enma.lol/{slug or 'anime'}-{anilist_id}"
 
 
 class AnimeUnavailable(RuntimeError):
@@ -121,21 +134,31 @@ class AnimeService:
         async def load():
             if source == "jikan":
                 try:
-                    return await self.get_details(anime_id)
+                    result = await self.get_details(anime_id)
                 except httpx.HTTPStatusError as exc:
                     if exc.response.status_code == 404:
                         return None
                     raise AnimeUnavailable() from exc
                 except (httpx.HTTPError, TimeoutError, ValueError) as exc:
                     raise AnimeUnavailable() from exc
+                if result:
+                    try:
+                        async with asyncio.timeout(3):
+                            match = (await self._anilist(_ENMA_BY_MAL, {"malId": anime_id})).get("Media")
+                        if match:
+                            result["enma_url"] = self._anilist_item(match)["enma_url"]
+                    except (AnimeUnavailable, TimeoutError):
+                        pass
+                return result
             item = (await self._anilist(_DETAIL, {"id": anime_id})).get("Media")
             return self._anilist_item(item, detail=True) if item else None
         return await self._cached((source, anime_id), 300, load)
 
     def _anilist_item(self, item, *, detail=False):
         title = item.get("title") or {}
+        name = title.get("english") or title.get("romaji") or title.get("native")
         score = item.get("averageScore")
-        result = {"id": item["id"], "title": title.get("english") or title.get("romaji") or title.get("native"),
+        result = {"id": item["id"], "title": name, "enma_url": _enma_url(item["id"], name),
                   "poster_url": (item.get("coverImage") or {}).get("large"), "year": item.get("seasonYear"),
                   "score": score / 10 if isinstance(score, (int, float)) else None, "episodes": item.get("episodes"),
                   "season": item.get("season"), "status": item.get("status")}

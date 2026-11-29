@@ -68,7 +68,14 @@
         button.append(frame, element("span", name, "catalog-card__title"),
             element("span", facts(item), "catalog-card__meta"));
         button.addEventListener("click", () => void showDetails(item, provider, button));
-        return button;
+        const entry = element("article", null, "anime-card-item");
+        entry.append(button);
+        const link = externalLink(t("Watch on Enma", "Ver en Enma"), item.enma_url);
+        if (link) {
+            link.setAttribute("aria-label", `${t("Watch on Enma", "Ver en Enma")} · ${name}`);
+            entry.append(link);
+        }
+        return entry;
     }
 
     async function loadCatalog(next) {
@@ -101,14 +108,19 @@
         }
     }
 
-    function addLink(name, destination) {
+    function externalLink(name, destination) {
         const url = safeUrl(destination);
-        if (!url || !name) return;
+        if (!url || !name) return null;
         const link = element("a", name, "button button--compact button--ghost");
         link.href = url.href;
         link.target = "_blank";
         link.rel = "noopener noreferrer";
-        sources.append(link);
+        return link;
+    }
+
+    function addLink(name, destination) {
+        const link = externalLink(name, destination);
+        if (link) sources.append(link);
     }
 
     async function showDetails(item, provider, trigger) {
@@ -119,11 +131,15 @@
         meta.textContent = facts(item);
         artwork.replaceChildren(poster(item));
         sources.replaceChildren();
+        const enmaLabel = t("Watch on Enma", "Ver en Enma");
+        const enmaLink = externalLink(enmaLabel, item.enma_url);
+        if (enmaLink) sources.append(enmaLink);
         description.textContent = t("Loading details…", "Cargando ficha…");
         if (!modal.open) modal.showModal();
         try {
             const result = await fetchJson(`/anime/api/catalog/${provider}/${encodeURIComponent(item.id)}`, request.signal);
             if (request.signal.aborted || !modal.open) return;
+            if (!enmaLink) addLink(enmaLabel, result.enma_url);
             description.textContent = result.synopsis || t("No synopsis available.", "Sin sinopsis disponible.");
             meta.textContent = [facts(result), ...(result.genres || []).slice(0, 3)].filter(Boolean).join(" · ");
             const trailer = safeUrl(result.trailer_url);
@@ -140,7 +156,7 @@
             const retryDetails = element("button", t("Try again", "Reintentar"), "button button--compact");
             retryDetails.type = "button";
             retryDetails.addEventListener("click", () => void showDetails(item, provider, trigger));
-            sources.replaceChildren(retryDetails);
+            sources.append(retryDetails);
         }
     }
 
