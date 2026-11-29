@@ -26,11 +26,12 @@ def get_password_hash(password):
 def get_user_by_username(db: Session, username: str):
     return db.query(database.User).filter(database.User.username == username).first()
 
-def create_user_in_db(db: Session, username: str, password: str):
+def create_user_in_db(db: Session, username: str, password: str, *, is_admin=False, can_download=False):
     if not is_valid_username(username):
         raise ValueError("Username must be 3-32 characters and use only letters, numbers, dots, dashes, or underscores")
     hashed_password = get_password_hash(password)
-    db_user = database.User(username=username, hashed_password=hashed_password)
+    db_user = database.User(username=username, hashed_password=hashed_password,
+                            is_admin=is_admin, can_download=is_admin or can_download)
     db.add(db_user)
     db.flush()
     db.add(database.UserPreferences(user_id=db_user.id))

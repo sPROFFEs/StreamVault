@@ -21,7 +21,7 @@ class UserLibraryService:
         if data_root is None:
             try:
                 from config import settings
-                data_root = settings.USER_DATA_ROOT
+                data_root = settings.users_data_path
             except Exception:
                 data_root = os.path.join(os.environ.get("DATA_ROOT", "/saas-data"), "users")
         self.data_root = data_root
@@ -540,6 +540,8 @@ class UserLibraryService:
     def _connection(self, username: str):
         db_path = self._db_path(username)
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        if not os.path.isfile(db_path):
+            self._initialized_dbs.discard(db_path)
         connection = None
         last_err = None
         for attempt in range(3):
@@ -579,9 +581,12 @@ class UserLibraryService:
             except Exception:
                 pass
 
+    @staticmethod
+    def directory_name(username: str) -> str:
+        return "".join(char for char in username or "" if char.isalnum() or char in ("-", "_")) or "user"
+
     def _db_path(self, username: str) -> str:
-        safe_username = "".join(char for char in username if char.isalnum() or char in ("-", "_")) or "user"
-        return os.path.join(self.data_root, safe_username, "library.db")
+        return os.path.join(self.data_root, self.directory_name(username), "library.db")
 
 
 user_library_service = UserLibraryService()

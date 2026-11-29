@@ -1,162 +1,166 @@
-const LANG = window.APP_LANG === "es" ? "es" : "en";
-const TEXT = {
-    en: {
-        noResults: "No results.",
-        noScore: "no score",
-        anime: "Anime",
-        noSynopsis: "No synopsis.",
-        streaming: "streaming",
-        external: "external",
-        reference: "reference",
-        malEntry: "MAL entry",
-        open: "Open",
-        noOfficialSources: "No official sources attached.",
-    },
-    es: {
-        noResults: "No hay resultados.",
-        noScore: "sin score",
-        anime: "Anime",
-        noSynopsis: "Sin sinopsis.",
-        streaming: "streaming",
-        external: "externo",
-        reference: "referencia",
-        malEntry: "Ficha MAL",
-        open: "Abrir",
-        noOfficialSources: "No hay fuentes oficiales asociadas.",
-    },
-}[LANG];
+(() => {
+    const spanish = document.documentElement.lang === "es";
+    const t = (english, es) => spanish ? es : english;
+    const byId = id => document.getElementById(id);
+    const grid = byId("anime-grid");
+    const modal = byId("anime-modal");
+    const close = byId("anime-close");
+    const title = byId("anime-title");
+    const meta = byId("anime-meta");
+    const artwork = byId("anime-media-box");
+    const description = byId("anime-description");
+    const sources = byId("anime-sources");
+    const status = byId("anime-status");
+    const search = byId("anime-search");
+    const retry = byId("anime-retry");
+    const season = byId("anime-season");
+    const top = byId("anime-top");
+    let catalogRequest, detailRequest, returnFocus;
+    let view = "season";
 
-const animeGrid = document.getElementById("anime-grid");
-const animeModal = document.getElementById("anime-modal");
-const animeMediaBox = document.getElementById("anime-media-box");
-const animeTitle = document.getElementById("anime-title");
-const animeMeta = document.getElementById("anime-meta");
-const animeDescription = document.getElementById("anime-description");
-const animeSources = document.getElementById("anime-sources");
-const animeSourceCount = document.getElementById("anime-source-count");
+    function safeUrl(value) {
+        try {
+            const url = new URL(value);
+            if (url.protocol === "https:" && !url.username && !url.password) return url;
+        } catch (_) {}
+        return null;
+    }
 
-const animeCache = new Map();
+    function element(tag, text, className) {
+        const node = document.createElement(tag);
+        if (text) node.textContent = text;
+        if (className) node.className = className;
+        return node;
+    }
 
-async function fetchJson(url, fallback = null) {
-    try {
-        const response = await fetch(url);
+    function poster(item, lazy) {
+        const placeholder = element("span", t("No artwork", "Sin carátula"), "anime-card__placeholder");
+        const url = safeUrl(item.poster_url);
+        if (!url) return placeholder;
+        const image = element("img");
+        image.alt = "";
+        image.src = url.href;
+        image.decoding = "async";
+        image.width = 300;
+        image.height = 450;
+        if (lazy) image.loading = "lazy";
+        image.addEventListener("error", () => image.replaceWith(placeholder), {once: true});
+        return image;
+    }
+
+    function facts(item) {
+        return [item.year, item.episodes ? `${item.episodes} ${t("eps.", "ep.")}` : null,
+            item.score ? `${item.score}/10` : null].filter(Boolean).join(" · ");
+    }
+
+    async function fetchJson(url, signal) {
+        const response = await fetch(url, {signal});
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return await response.json();
-    } catch (error) {
-        console.error(url, error);
-        return fallback;
-    }
-}
-
-function renderAnimeGrid(items) {
-    if (!items?.length) {
-        animeGrid.innerHTML = `<div class="empty-state">${TEXT.noResults}</div>`;
-        return;
+        return response.json();
     }
 
-    animeGrid.innerHTML = items.map((item) => {
-        animeCache.set(String(item.id), item);
-        return `
-            <button class="catalog-card" type="button" data-anime-id="${item.id}">
-                <img src="${item.poster_url || "https://placehold.co/500x750/181818/f3f3f3?text=Anime"}" alt="${escapeHtml(item.title)}" loading="lazy">
-                <span class="catalog-card__title">${escapeHtml(item.title)}</span>
-                <span class="catalog-card__meta">${item.year || item.season || ""} · ${item.score || TEXT.noScore}</span>
-            </button>
-        `;
-    }).join("");
+    function card(item, provider) {
+        const button = element("button", null, "catalog-card anime-card");
+        button.type = "button";
+        const name = item.title || "Anime";
+        const frame = element("span", null, "anime-card__art");
+        frame.append(poster(item, true));
+        button.append(frame, element("span", name, "catalog-card__title"),
+            element("span", facts(item), "catalog-card__meta"));
+        button.addEventListener("click", () => void showDetails(item, provider, button));
+        return button;
+    }
 
-    animeGrid.querySelectorAll("[data-anime-id]").forEach((button) => {
-        button.addEventListener("click", () => openAnime(button.dataset.animeId));
+    async function loadCatalog(next) {
+        view = next;
+        catalogRequest?.abort();
+        const request = catalogRequest = new AbortController();
+        const params = new URLSearchParams({view});
+        if (view === "search") params.set("q", search.value.trim());
+        else search.value = "";
+        top.setAttribute("aria-pressed", String(view === "top"));
+        season.setAttribute("aria-pressed", String(view === "season"));
+        grid.setAttribute("aria-busy", "true");
+        retry.hidden = true;
+        status.textContent = t("Loading anime…", "Cargando anime…");
+        grid.replaceChildren();
+        try {
+            const data = await fetchJson(`/anime/api/catalog?${params}`, request.signal);
+            if (request.signal.aborted) return;
+            const provider = data.source === "Jikan" ? "jikan" : "anilist";
+            grid.replaceChildren(...data.items.map(item => card(item, provider)));
+            status.textContent = data.items.length
+                ? `${data.items.length} ${t("titles", "títulos")} · ${data.source}`
+                : t("No titles found.", "No se encontraron títulos.");
+        } catch (_) {
+            if (request.signal.aborted) return;
+            retry.hidden = false;
+            status.textContent = t("The catalog is temporarily unavailable.", "El catálogo no está disponible temporalmente.");
+        } finally {
+            if (catalogRequest === request) grid.setAttribute("aria-busy", "false");
+        }
+    }
+
+    function addLink(name, destination) {
+        const url = safeUrl(destination);
+        if (!url || !name) return;
+        const link = element("a", name, "button button--compact button--ghost");
+        link.href = url.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        sources.append(link);
+    }
+
+    async function showDetails(item, provider, trigger) {
+        detailRequest?.abort();
+        const request = detailRequest = new AbortController();
+        returnFocus = trigger;
+        title.textContent = item.title || "Anime";
+        meta.textContent = facts(item);
+        artwork.replaceChildren(poster(item));
+        sources.replaceChildren();
+        description.textContent = t("Loading details…", "Cargando ficha…");
+        if (!modal.open) modal.showModal();
+        try {
+            const result = await fetchJson(`/anime/api/catalog/${provider}/${encodeURIComponent(item.id)}`, request.signal);
+            if (request.signal.aborted || !modal.open) return;
+            description.textContent = result.synopsis || t("No synopsis available.", "Sin sinopsis disponible.");
+            meta.textContent = [facts(result), ...(result.genres || []).slice(0, 3)].filter(Boolean).join(" · ");
+            const trailer = safeUrl(result.trailer_url);
+            if (trailer && ["www.youtube.com", "youtube.com", "youtu.be"].includes(trailer.hostname)) {
+                addLink(t("Watch trailer", "Ver tráiler"), trailer.href);
+            }
+            for (const destination of (result.streaming || []).slice(0, 12)) {
+                if (destination) addLink(destination.name, destination.url);
+            }
+            addLink(provider === "anilist" ? "AniList" : "MyAnimeList", result.url);
+        } catch (_) {
+            if (request.signal.aborted) return;
+            description.textContent = t("The details could not be loaded.", "No se pudo cargar la ficha.");
+            const retryDetails = element("button", t("Try again", "Reintentar"), "button button--compact");
+            retryDetails.type = "button";
+            retryDetails.addEventListener("click", () => void showDetails(item, provider, trigger));
+            sources.replaceChildren(retryDetails);
+        }
+    }
+
+    byId("anime-search-form").addEventListener("submit", event => {
+        event.preventDefault();
+        void loadCatalog(search.value.trim() ? "search" : "season");
     });
-}
-
-async function loadSeason() {
-    renderAnimeGrid(await fetchJson("/anime/api/season", []));
-}
-
-async function loadTop() {
-    renderAnimeGrid(await fetchJson("/anime/api/top", []));
-}
-
-async function searchAnime(query) {
-    if (!query.trim()) return loadSeason();
-    renderAnimeGrid(await fetchJson(`/anime/api/search?q=${encodeURIComponent(query.trim())}`, []));
-}
-
-async function openAnime(id) {
-    const detail = await fetchJson(`/anime/api/${id}`, null);
-    if (!detail) return;
-
-    animeModal.classList.add("active");
-    animeTitle.textContent = detail.title || TEXT.anime;
-    animeMeta.textContent = [detail.year, detail.season, detail.score ? `${detail.score}/10` : "", (detail.genres || []).slice(0, 3).join(", ")].filter(Boolean).join(" · ");
-    animeDescription.textContent = detail.synopsis || TEXT.noSynopsis;
-    const embedUrl = formatEmbedUrl(detail.trailer_url);
-    animeMediaBox.innerHTML = embedUrl
-        ? `<iframe src="${embedUrl}" allow="autoplay; fullscreen" allowfullscreen webkitallowfullscreen="true" mozallowfullscreen="true" style="width: 100%; height: 100%; border: 0;"></iframe>`
-        : `<img class="detail-poster" src="${detail.poster_url || "https://placehold.co/1200x675/181818/f3f3f3?text=Anime"}" alt="${escapeHtml(detail.title)}">`;
-
-    const sourceItems = [
-        ...(detail.streaming || []).map((item) => ({ name: item.name, url: item.url, type: TEXT.streaming })),
-        ...(detail.external || []).slice(0, 10).map((item) => ({ name: item.name, url: item.url, type: TEXT.external })),
-        detail.url ? [{ name: TEXT.malEntry, url: detail.url, type: TEXT.reference }] : [],
-    ].filter((item) => (
-        item &&
-        item.name &&
-        item.url &&
-        item.name !== "undefined" &&
-        item.url !== "undefined"
-    ));
-    animeSourceCount.textContent = String(sourceItems.length);
-    animeSources.innerHTML = sourceItems.length
-        ? sourceItems.map((item) => `
-            <div class="source-item">
-                <div>
-                    <strong>${escapeHtml(item.name)}</strong>
-                    <div class="muted">${escapeHtml(item.type)}</div>
-                </div>
-                <a class="button" href="${item.url}" target="_blank" rel="noreferrer">${TEXT.open}</a>
-            </div>
-        `).join("")
-        : `<div class="empty-state">${TEXT.noOfficialSources}</div>`;
-}
-
-function closeAnime() {
-    animeModal.classList.remove("active");
-    animeMediaBox.innerHTML = "";
-}
-
-function formatEmbedUrl(url) {
-    if (!url) return "";
-    let videoId = "";
-    if (url.includes("youtube.com/watch")) {
-        try { videoId = new URL(url).searchParams.get("v"); } catch(e){}
-    } else if (url.includes("youtu.be/")) {
-        videoId = url.split("youtu.be/")[1]?.split("?")[0];
-    } else if (url.includes("youtube.com/embed/")) {
-        return url;
-    }
-    if (videoId) return `https://www.youtube.com/embed/${videoId}?autoplay=1`;
-    return url;
-}
-
-function escapeHtml(value) {
-    return String(value)
-        .replaceAll("&", "&amp;")
-        .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;")
-        .replaceAll('"', "&quot;")
-        .replaceAll("'", "&#39;");
-}
-
-document.getElementById("anime-season").addEventListener("click", loadSeason);
-document.getElementById("anime-top").addEventListener("click", loadTop);
-document.getElementById("anime-search").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") searchAnime(event.target.value);
-});
-document.getElementById("anime-close").addEventListener("click", closeAnime);
-animeModal.addEventListener("click", (event) => {
-    if (event.target === animeModal) closeAnime();
-});
-
-window.addEventListener("DOMContentLoaded", loadSeason);
+    top.addEventListener("click", () => void loadCatalog("top"));
+    season.addEventListener("click", () => void loadCatalog("season"));
+    retry.addEventListener("click", () => void loadCatalog(view));
+    close.addEventListener("click", () => modal.close());
+    modal.addEventListener("click", event => { if (event.target === modal) modal.close(); });
+    modal.addEventListener("close", () => {
+        detailRequest?.abort();
+        if (returnFocus?.isConnected) returnFocus.focus();
+    });
+    window.addEventListener("pagehide", () => {
+        catalogRequest?.abort();
+        if (modal.open) modal.close();
+    });
+    window.addEventListener("pageshow", event => { if (event.persisted && !grid.children.length) void loadCatalog(view); });
+    void loadCatalog("season");
+})();

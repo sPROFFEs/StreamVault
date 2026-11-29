@@ -1,9 +1,14 @@
 import asyncio
+import logging
+from tempfile import mkdtemp
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Request, Depends, Form, HTTPException, Query
 from fastapi.responses import RedirectResponse, JSONResponse, FileResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 import database, auth
 import psutil
 import shutil
@@ -28,6 +33,9 @@ from services import storage_maintenance
 from services.storage_policy import disk_free_bytes
 from services.storage_reservations import reservation_totals
 from services.download_queue import ACTIVE
+from services.user_library_service import UserLibraryService
+
+logger = logging.getLogger(__name__)
 
 cloudflared_manager = CloudflaredManager(
     settings.DATA_ROOT,
@@ -50,29 +58,10 @@ def get_db():
 
 # DEPENDENCIA DE SEGURIDAD
 def get_current_admin(request: Request, db: Session = Depends(get_db)):
-    token = request.cookies.get("access_token")
-    if not token: raise HTTPException(status_code=401)
-    
-    username = auth.get_username_from_token(token)
-    user = auth.get_user_by_username(db, username)
-    
-    if not user or not user.is_admin:
+    user = auth.get_current_user(request, db)
+    if not user.is_admin:
         raise HTTPException(status_code=403, detail="Access denied.")
     return user
-
-def get_dir_size(path):
-    """Calcula el tamaño total de un directorio en bytes."""
-    total = 0
-    try:
-        with os.scandir(path) as it:
-            for entry in it:
-                if entry.is_file():
-                    total += entry.stat().st_size
-                elif entry.is_dir():
-                    total += get_dir_size(entry.path)
-    except Exception: pass
-    return total
-
 
 class TunnelConfigPayload(BaseModel):
     enabled: bool | None = None
@@ -181,8 +170,8 @@ def admin_panel(request: Request, db: Session = Depends(get_db)):
         return RedirectResponse("/portal")
 
     # Calculamos el total de disco para el atributo 'max' del HTML
-    disk = shutil.disk_usage("/saas-data")
-    download_usage_bytes = get_path_size_bytes("/saas-data/downloads")
+    disk = shutil.disk_usage(settings.DATA_ROOT)
+    download_usage_bytes = get_path_size_bytes(settings.DOWNLOADS_ROOT)
     download_quota_gb = get_global_download_quota_gb()
     download_quota_bytes = download_quota_gb * (1024**3)
     download_usage_percent = round(min(100.0, (download_usage_bytes / download_quota_bytes) * 100), 1) if download_quota_bytes else 0.0
@@ -208,7 +197,7 @@ def admin_panel(request: Request, db: Session = Depends(get_db)):
         "disk_percent": disk_percent
     }
 
-    users = db.query(database.User).all()
+    users = db.query(database.User).order_by(database.User.is_admin.desc(), database.User.username.collate("NOCASE")).all()
     
     return templates.TemplateResponse(request, "admin.html", {
         "request": request, 
@@ -218,9 +207,27 @@ def admin_panel(request: Request, db: Session = Depends(get_db)):
         "sys_stats": sys_stats,
     })
 
-# API ACCIONES
+def _users_result(request, english, spanish, *, destination=None, error=False):
+    params = {"tab": "users", "error" if error else "msg": spanish if request.cookies.get("lang") == "es" else english}
+    if destination is not None:
+        params["account"] = destination
+    return RedirectResponse("/admin/?" + urlencode(params), status_code=303)
+
+
+def _password_allowed(password):
+    return len(password.encode("utf-8")) <= 72 and auth.is_password_strong(password)
+
+
+def _lock_account_changes(db, admin):
+    db.execute(text("BEGIN IMMEDIATE"))
+    current = db.get(database.User, admin.id, populate_existing=True)
+    if not current or not current.is_active or not current.is_admin:
+        raise HTTPException(403, "Access denied.")
+
+
 @router.post("/users/create")
-async def create_user(
+def create_user(
+    request: Request,
     username: str = Form(...), 
     password: str = Form(...), 
     is_admin: bool = Form(False),
@@ -228,104 +235,110 @@ async def create_user(
     db: Session = Depends(get_db),
     admin: database.User = Depends(get_current_admin)
 ):
-    # 1. EL IF AQUÍ (Validar complejidad antes de crear)
     if not auth.is_valid_username(username):
-        return RedirectResponse("/admin?manage_users=1&error=Invalid username", status_code=303)
-    if not auth.is_password_strong(password):
-        return RedirectResponse("/admin?manage_users=1&error=Weak password: use 8 characters, uppercase, numbers and symbols", status_code=303)
-
-    existing = auth.get_user_by_username(db, username)
-    if existing: return RedirectResponse("/admin?manage_users=1&error=User already exists", status_code=303)
-    
-    new_user = auth.create_user_in_db(db, username, password)
-    if is_admin or can_download:
-        new_user.is_admin = is_admin
-        new_user.can_download = is_admin or can_download
-        db.commit()
-    
-    # Crear directorio de datos del usuario
-    user_dir = f"/saas-data/users/{username}"
-    os.makedirs(user_dir, exist_ok=True)
-
-    return RedirectResponse("/admin?manage_users=1&msg=Account created", status_code=303)
+        return _users_result(request, "Invalid username", "Nombre de usuario no válido", error=True)
+    if not _password_allowed(password):
+        return _users_result(request, "Check the password requirements", "Comprueba los requisitos de la contraseña", error=True)
+    _lock_account_changes(db, admin)
+    key = UserLibraryService.directory_name(username).casefold()
+    if any(UserLibraryService.directory_name(name).casefold() == key for name, in db.query(database.User.username)):
+        return _users_result(request, "This username or an equivalent name already exists", "Ya existe este nombre de usuario o uno equivalente", error=True)
+    try:
+        account = auth.create_user_in_db(db, username, password, is_admin=is_admin, can_download=can_download)
+    except IntegrityError:
+        db.rollback()
+        return _users_result(request, "Username already exists", "Ya existe este usuario", error=True)
+    return _users_result(request, "Account created", "Cuenta creada", destination=account.id)
 
 @router.post("/users/delete")
-async def delete_user(
+def delete_user(
+    request: Request,
     user_id: int = Form(...),
+    confirm_delete: bool = Form(False),
     db: Session = Depends(get_db),
     admin: database.User = Depends(get_current_admin)
 ):
-    user_del = db.query(database.User).filter(database.User.id == user_id).first()
-    
-    # Seguridad de Nivel 0: No borrar al admin actual
-    if not user_del or user_del.id == admin.id:
-        return RedirectResponse("/admin?manage_users=1&error=Action not allowed", status_code=303)
-
-    username = user_del.username
-    if not auth.is_valid_username(username):
-        return RedirectResponse("/admin?manage_users=1&error=Invalid stored username", status_code=303)
-    user_data_path = resolve_library_path("/saas-data/users", username)
-    bytes_to_free = 0
-
+    if not confirm_delete:
+        return _users_result(request, "Confirm deletion before continuing", "Confirma la eliminación antes de continuar", destination=user_id, error=True)
+    _lock_account_changes(db, admin)
+    account = db.get(database.User, user_id)
+    if not account or account.id == admin.id:
+        return _users_result(request, "This account cannot be deleted", "No puedes eliminar esta cuenta", error=True)
+    username = account.username
+    names = {UserLibraryService.directory_name(username)}
+    if auth.is_valid_username(username):
+        names.add(username)
+    moved = []
+    quarantine = None
     try:
-        # 1. CALCULAR ESPACIO (Antes de borrar)
-        if user_data_path.exists():
-            bytes_to_free = get_dir_size(user_data_path)
-
-        # 2. PURGA DOCKER
-        # Intentamos limpiar tanto el nombre legado como el nombre nuevo.
-        docker_bin = shutil.which("docker")
-        if docker_bin:
-            subprocess.run([docker_bin, "rm", "-f", f"navidrome-{username}"], check=False, capture_output=True)
-            subprocess.run([docker_bin, "rm", "-f", f"streamvault-media-{username}"], check=False, capture_output=True)
-
-        # 3. PURGA DISCO
-        if user_data_path.exists():
-            shutil.rmtree(user_data_path)
-
-        # 4. PURGA DB (Manual para evitar huérfanos si no hay CASCADE)
-        # Borramos sus playlists y tracks primero si es necesario
-        # db.query(database.DownloadJob).filter(database.DownloadJob.user_id == user_id).delete()
-        
-        db.delete(user_del)
+        db.delete(account)
+        db.flush()
+        shared_names = {value.casefold() for name, in db.query(database.User.username) if name
+                        for value in (name, UserLibraryService.directory_name(name))}
+        root = Path(settings.users_data_path)
+        personal = [root / name for name in sorted(names) if name.casefold() not in shared_names]
+        for path in personal:
+            if path.is_symlink() or path.exists() and not path.is_dir():
+                raise ValueError("Unexpected account data path")
+            if path.is_dir():
+                if quarantine is None:
+                    quarantine = Path(mkdtemp(prefix=".deleted-", dir=root))
+                target = quarantine / path.name
+                path.rename(target)
+                moved.append((path, target))
         db.commit()
-
-        # Conversión a formato legible
-        if bytes_to_free > 1024**3:
-            freed_str = f"{round(bytes_to_free / 1024**3, 2)} GB"
-        else:
-            freed_str = f"{round(bytes_to_free / 1024**2, 2)} MB"
-
-        return RedirectResponse(f"/admin?manage_users=1&msg=User {username} removed. Recovered {freed_str}", status_code=303)
-
-    except Exception as e:
+    except Exception as exc:
+        for path, target in reversed(moved):
+            try:
+                target.rename(path)
+            except OSError:
+                logger.error("Account deletion could not restore personal data")
         db.rollback()
-        return RedirectResponse(f"/admin?manage_users=1&error=Purge error: {str(e)}", status_code=303)
+        if quarantine is not None:
+            try:
+                quarantine.rmdir()
+            except OSError:
+                pass
+        logger.warning("Account deletion failed (%s)", type(exc).__name__)
+        return _users_result(request, "Could not delete the account", "No se pudo eliminar la cuenta", destination=user_id, error=True)
+    if quarantine is not None:
+        try:
+            shutil.rmtree(quarantine)
+        except OSError:
+            logger.warning("Deleted account has personal data pending cleanup")
+            return _users_result(request, "Account removed. Some personal files could not be cleared.",
+                                 "Cuenta eliminada. Quedaron archivos personales por limpiar.")
+    return _users_result(request, "Account deleted", "Cuenta eliminada")
         
 @router.post("/users/reset-password")
-async def reset_user_password(
+def reset_user_password(
+    request: Request,
     user_id: int = Form(...),
     new_password: str = Form(...),
+    confirm_password: str | None = Form(None),
     db: Session = Depends(get_db),
     admin: database.User = Depends(get_current_admin)
 ):
-    # 2. EL IF AQUÍ (Validar complejidad antes de resetear)
-    if not auth.is_password_strong(new_password):
-        return RedirectResponse("/admin?manage_users=1&error=The new password is too weak", status_code=303)
-
-    user_to_edit = db.query(database.User).filter(database.User.id == user_id).first()
-    if not user_to_edit:
-        return RedirectResponse("/admin?manage_users=1&error=User not found", status_code=303)
-    
-    # Hashear y actualizar
-    user_to_edit.hashed_password = auth.get_password_hash(new_password)
+    if user_id == admin.id:
+        return _users_result(request, "Use Account Settings to change your own password", "Usa Ajustes de cuenta para cambiar tu contraseña", error=True)
+    if confirm_password is not None and confirm_password != new_password:
+        return _users_result(request, "Passwords do not match", "Las contraseñas no coinciden", destination=user_id, error=True)
+    if not _password_allowed(new_password):
+        return _users_result(request, "Check the password requirements", "Comprueba los requisitos de la contraseña", destination=user_id, error=True)
+    password_hash = auth.get_password_hash(new_password)
+    _lock_account_changes(db, admin)
+    account = db.get(database.User, user_id)
+    if not account:
+        return _users_result(request, "Account not found", "No se encontró la cuenta", error=True)
+    account.hashed_password = password_hash
     db.commit()
-    
-    return RedirectResponse(f"/admin?manage_users=1&msg=Password updated for {user_to_edit.username}", status_code=303)
+    return _users_result(request, "Password updated. The user must sign in again.",
+                         "Contraseña actualizada. El usuario debe volver a iniciar sesión.", destination=user_id)
 
 
 @router.post("/users/update-state")
-async def update_user_state(
+def update_user_state(
+    request: Request,
     user_id: int = Form(...),
     is_admin: bool = Form(False),
     is_active: bool = Form(False),
@@ -333,15 +346,16 @@ async def update_user_state(
     db: Session = Depends(get_db),
     admin: database.User = Depends(get_current_admin)
 ):
-    user_to_edit = db.query(database.User).filter(database.User.id == user_id).first()
+    _lock_account_changes(db, admin)
+    user_to_edit = db.get(database.User, user_id)
     if not user_to_edit or user_to_edit.id == admin.id:
-        return RedirectResponse("/admin?manage_users=1&error=Action not allowed", status_code=303)
+        return _users_result(request, "This account's access cannot be changed", "No puedes cambiar el acceso de esta cuenta", error=True)
 
     user_to_edit.is_admin = is_admin
     user_to_edit.is_active = is_active
     user_to_edit.can_download = is_admin or can_download
     db.commit()
-    return RedirectResponse(f"/admin?manage_users=1&msg=State updated for {user_to_edit.username}", status_code=303)
+    return _users_result(request, "Account access updated", "Acceso de la cuenta actualizado", destination=user_id)
 
 @router.post("/system/flush-ram")
 async def flush_ram(db: Session = Depends(get_db), admin: database.User = Depends(get_current_admin)):

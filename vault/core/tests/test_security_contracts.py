@@ -4,13 +4,15 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_application_has_a_global_session_boundary():
+def test_application_has_a_global_session_boundary(regression_client):
     source = (PROJECT_ROOT / "core/main.py").read_text()
 
     assert "async def enforce_security_boundary" in source
-    assert 'path.startswith("/api/")' in source
-    assert 'status_code=401' in source
     assert "is_active" in source
+    for endpoint in ("/api/library/favorites", "/anime/api/catalog"):
+        response = regression_client.get(endpoint)
+        assert response.status_code == 401
+        assert response.json()["detail"] == "Authentication required"
 
 
 def test_public_user_creation_requires_an_administrator():

@@ -40,7 +40,7 @@ def test_selected_destination_has_semantic_current_state(path, query, target):
     assert {link["href"] for link in selected} == {target}
 
 
-def test_shell_routes_resolve_with_existing_security_and_anime_redirect(regression_client, monkeypatch, tmp_path):
+def test_shell_routes_resolve_with_existing_security(regression_client, monkeypatch, tmp_path):
     import auth
     from routers import admin
     # Keep production-only disk paths and updater probes out of this route check.
@@ -49,10 +49,7 @@ def test_shell_routes_resolve_with_existing_security_and_anime_redirect(regressi
     monkeypatch.setattr(admin.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="", returncode=0))
     regression_client.cookies.set("access_token", auth.create_access_token({"sub": "baseline-admin"}))
     for path in ("/portal", "/browse?type=movie", "/browse?type=tv", "/browse?type=movie&view=favorites",
-                 "/iptv", "/youtube", "/downloads", "/settings", "/admin", "/media/7?type=movie"):
+                 "/iptv", "/youtube", "/anime", "/downloads", "/settings", "/admin", "/media/7?type=movie"):
         response = regression_client.get(path, follow_redirects=True)
         assert response.status_code == 200, path
         assert BeautifulSoup(response.text, "html.parser").select_one("#top-nav"), path
-    response = regression_client.get("/anime")
-    assert response.status_code == 302
-    assert response.headers["location"] == "https://www.enma.lol"

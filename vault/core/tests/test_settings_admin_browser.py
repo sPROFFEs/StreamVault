@@ -189,6 +189,23 @@ def test_admin_panels_labels_and_layout(baseline_page):
     expect(page.locator("#tmdb-result")).to_contain_text("Key saved")
 
 
+def test_admin_user_search_and_explicit_delete_confirmation(baseline_page):
+    admin(baseline_page)
+    page = baseline_page.page
+    page.get_by_role("tab", name="Users", exact=True).click()
+    page.get_by_role("searchbox", name="Find an account").fill("long account")
+    account = page.locator(".um-user-card").filter(has_text="Viewer with a long account name")
+    expect(page.locator(".um-user-card:visible")).to_have_count(1)
+    account.locator("summary").click()
+    expect(account.get_by_label("Confirm password")).to_be_visible()
+    expect(account.get_by_role("button", name="Save permissions")).to_be_visible()
+    delete = account.locator('form[action$="/delete"]')
+    assert not delete.evaluate("form => form.checkValidity()")
+    delete.get_by_role("checkbox").check()
+    assert delete.evaluate("form => form.checkValidity()")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
 def test_admin_dialog_tab_cycle_cancel_and_back(baseline_page):
     admin(baseline_page)
     page = baseline_page.page

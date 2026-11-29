@@ -1,0 +1,98 @@
+{% macro user_text(en, es) %}{{ en if lang == 'en' else es }}{% endmacro %}
+<section class="panel admin-tab-panel" id="user-manager-section" role="tabpanel" aria-labelledby="admin-tab-users" data-admin-panel="users" {% if selected_tab != 'users' %}hidden{% endif %}>
+    <div class="panel__body">
+        <div class="admin-section-heading">
+            <h2 class="panel__title">{{ user_text('Users and access', 'Usuarios y acceso') }}</h2>
+        </div>
+        <div class="admin-users-grid">
+            <form action="/admin/users/create" method="post" class="um-create-form">
+                <h3>{{ user_text('Create account', 'Crear cuenta') }}</h3>
+                <div class="um-field">
+                    <label for="um-username">{{ user_text('Username', 'Usuario') }}</label>
+                    <input id="um-username" class="filter-input" type="text" autocomplete="off" name="username" minlength="3" maxlength="32" aria-describedby="um-username-help" required>
+                    <small id="um-username-help" class="field-hint">{{ user_text('3–32 letters, numbers, dots, hyphens or underscores. Start with a letter or number.', '3–32 letras, números, puntos, guiones o guiones bajos. Empieza por una letra o un número.') }}</small>
+                </div>
+                <div class="um-field">
+                    <label for="um-password">{{ user_text('Password', 'Contraseña') }}</label>
+                    <input id="um-password" class="filter-input" type="password" autocomplete="new-password" name="password" minlength="8" maxlength="72" aria-describedby="um-password-help" required>
+                    <small id="um-password-help" class="field-hint">{{ user_text('Use 8 or more characters with uppercase, lowercase, a number and a symbol.', 'Usa al menos 8 caracteres con mayúsculas, minúsculas, un número y un símbolo.') }}</small>
+                </div>
+                <div class="um-perms">
+                    <label class="um-check"><input type="checkbox" name="is_admin" value="true"> {{ user_text('Administrator', 'Administrador') }}</label>
+                    <label class="um-check"><input type="checkbox" name="can_download" value="true"> {{ user_text('Allow downloads', 'Permitir descargas') }}</label>
+                </div>
+                <button class="button button--primary" type="submit">{{ user_text('Create account', 'Crear cuenta') }}</button>
+            </form>
+            <div class="um-roster">
+                <h3>{{ user_text('Existing accounts', 'Cuentas existentes') }}</h3>
+                <div class="um-filters">
+                    <div class="um-field">
+                        <label for="um-search">{{ user_text('Find an account', 'Buscar una cuenta') }}</label>
+                        <input id="um-search" class="filter-input" type="search" autocomplete="off">
+                    </div>
+                    <div class="um-field">
+                        <label for="um-status">{{ user_text('Account status', 'Estado de la cuenta') }}</label>
+                        <select id="um-status" class="filter-select">
+                            <option value="all">{{ user_text('All accounts', 'Todas las cuentas') }}</option>
+                            <option value="active">{{ user_text('Active', 'Activas') }}</option>
+                            <option value="disabled">{{ user_text('Disabled', 'Desactivadas') }}</option>
+                        </select>
+                    </div>
+                </div>
+                <p id="um-empty" class="muted" role="status" {% if users %}hidden{% endif %}>{{ user_text('No matching accounts.', 'No hay cuentas que coincidan.') }}</p>
+                <div class="um-user-list">
+                    {% for u in users %}
+                    <details class="um-user-card" data-username="{{ u.username }}" data-status="{{ 'active' if u.is_active else 'disabled' }}" {% if request.query_params.get('account')|int == u.id %}open{% endif %}>
+                        <summary class="um-user-card__head" tabindex="0">
+                            <strong class="um-user-card__identity">{{ u.username }}</strong>
+                            <span class="um-user-card__badges">
+                                {% if u.username == username %}<span class="badge badge--neutral">{{ user_text('You', 'Tú') }}</span>{% endif %}
+                                {% if u.is_admin %}<span class="badge badge--warn">{{ user_text('Admin', 'Admin') }}</span>{% endif %}
+                                {% if u.can_download or u.is_admin %}<span class="badge badge--neutral">{{ user_text('Downloads', 'Descargas') }}</span>{% endif %}
+                                {% if u.is_active %}<span class="badge badge--ok">{{ user_text('Active', 'Activa') }}</span>
+                                {% else %}<span class="badge badge--warn">{{ user_text('Disabled', 'Desactivada') }}</span>{% endif %}
+                            </span>
+                        </summary>
+                        <div class="um-user-card__body">
+                            {% if u.username == username %}
+                            <a class="button button--ghost" href="/settings#sec-account">{{ user_text('Change your password in Settings', 'Cambia tu contraseña en Ajustes') }}</a>
+                            {% else %}
+                            <form action="/admin/users/update-state" method="post" class="um-account-action">
+                                <input type="hidden" name="user_id" value="{{ u.id }}">
+                                <h4>{{ user_text('Permissions', 'Permisos') }}</h4>
+                                <div class="um-perms">
+                                    <label class="um-check"><input type="checkbox" name="is_active" value="true" {% if u.is_active %}checked{% endif %}> {{ user_text('Active account', 'Cuenta activa') }}</label>
+                                    <label class="um-check"><input type="checkbox" name="is_admin" value="true" {% if u.is_admin %}checked{% endif %}> {{ user_text('Administrator', 'Administrador') }}</label>
+                                    <label class="um-check"><input type="checkbox" name="can_download" value="true" {% if u.can_download or u.is_admin %}checked{% endif %}> {{ user_text('Allow downloads', 'Permitir descargas') }}</label>
+                                </div>
+                                <button class="button button--compact" type="submit">{{ user_text('Save permissions', 'Guardar permisos') }}</button>
+                            </form>
+                            <form action="/admin/users/reset-password" method="post" class="um-account-action">
+                                <input type="hidden" name="user_id" value="{{ u.id }}">
+                                <h4>{{ user_text('Change password', 'Cambiar contraseña') }}</h4>
+                                <div class="um-password-fields">
+                                    <div class="um-field">
+                                        <label for="um-new-{{ u.id }}">{{ user_text('New password', 'Nueva contraseña') }}</label>
+                                        <input id="um-new-{{ u.id }}" class="filter-input" name="new_password" type="password" autocomplete="new-password" minlength="8" maxlength="72" required>
+                                    </div>
+                                    <div class="um-field">
+                                        <label for="um-confirm-{{ u.id }}">{{ user_text('Confirm password', 'Confirmar contraseña') }}</label>
+                                        <input id="um-confirm-{{ u.id }}" class="filter-input" name="confirm_password" type="password" autocomplete="new-password" minlength="8" maxlength="72" required>
+                                    </div>
+                                </div>
+                                <button class="button button--compact" type="submit">{{ user_text('Update password', 'Actualizar contraseña') }}</button>
+                            </form>
+                            <form action="/admin/users/delete" method="post" class="um-account-action">
+                                <input type="hidden" name="user_id" value="{{ u.id }}">
+                                <label class="um-check"><input type="checkbox" name="confirm_delete" value="true" required> {{ user_text('Confirm permanent deletion of this account and its personal data', 'Confirmo la eliminación definitiva de esta cuenta y sus datos personales') }}</label>
+                                <button class="button button--danger button--compact" type="submit">{{ user_text('Delete account', 'Eliminar cuenta') }}</button>
+                            </form>
+                            {% endif %}
+                        </div>
+                    </details>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+    </div>
+</section>

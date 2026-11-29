@@ -9,9 +9,22 @@
 .admin-page > .admin-tab-panel.panel .panel__body, .admin-page > .admin-tab-panel > .panel .panel__body { padding: 24px; }
 .admin-tab-panel { min-width: 0; }
 .admin-users-grid { display: grid; grid-template-columns: minmax(220px, .65fr) minmax(0, 1.35fr); gap: 32px; margin-top: 24px; }
-.admin-users-grid .um-user-card__actions { flex-wrap: wrap; }
+.um-create-form, .um-account-action, .um-roster, .um-user-list { display: grid; gap: 12px; align-content: start; }
+.um-create-form { align-self: start; padding: 20px; border-radius: var(--radius); background: var(--surface2); min-width: 0; }
+.um-create-form button, .um-account-action button { justify-self: start; white-space: normal; }
+.um-filters, .um-password-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.um-user-card { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface2); }
+.um-user-card__head { cursor: pointer; padding: 14px; }
+.um-user-card__badges, .um-perms { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.um-user-card__badges { margin-top: 8px; }
+.um-user-card__body { border-top: 1px solid var(--border); padding: 14px; }
+.um-account-action + .um-account-action { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 16px; }
+.um-check { display: inline-flex; align-items: center; gap: 6px; }
+.um-check input { flex: none; }
+.um-filters :is(input, select), .um-password-fields input { width: 100%; min-width: 0; }
 .admin-users-grid .um-field { display: grid; gap: 6px; }
 .admin-users-grid .um-field label { font-size: 13px; color: var(--text3); }
+@media (max-width: 580px) { .um-filters, .um-password-fields { grid-template-columns: minmax(0, 1fr); } }
 .admin-section-heading__actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .admin-cleaner-count { display: inline-grid; place-items: center; min-width: 18px; height: 18px; margin-left: 4px; padding: 0 4px; border-radius: 999px; background: var(--red); color: #fff; font-size: 10px; }
 .admin-explorer { display: grid; grid-template-columns: 196px minmax(0, 1fr); margin-top: 22px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
@@ -138,9 +151,7 @@
 .admin-page .admin-explorer__name strong { font-size: 14px; }
 .admin-page :is(.admin-explorer__name small, .admin-explorer__size, .admin-explorer__modified, .admin-explorer__columns, .admin-users-grid .um-field label) { font-size: 13px; }
 .admin-page .admin-explorer__entry, .admin-page .admin-explorer__columns { grid-template-columns: 24px minmax(0, 1fr) 80px 124px 92px; }
-.admin-page .um-user-card__head, .admin-page .um-perms { flex-wrap: wrap; gap: 12px; }
 .admin-page .um-user-card__identity { min-width: 0; overflow-wrap: anywhere; }
-.admin-page .um-inline-form { min-width: 0; flex-wrap: wrap; }
 .admin-page :is(.tunnel-config, .tunnel-create, .tunnel-create__grid > *, .um-create-form) { min-width: 0; }
 .admin-page .filter-input { max-width: 100%; }
 .admin-page .switch:has(input:focus-visible) { outline: 3px solid var(--focus); outline-offset: 4px; }

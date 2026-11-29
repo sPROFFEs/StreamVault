@@ -6,63 +6,66 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Anime · StreamVault</title>
     {% include "_metadata.html" %}
-    <link rel="stylesheet" href="/assets/css/app.css?v=20261008-1">
+    <link rel="stylesheet" href="/assets/css/app.css?v=20261126-1">
     <link rel="stylesheet" href="/assets/css/ui-extras.css?v=20261008-1">
+    <link rel="stylesheet" href="/assets/css/anime.css?v=20261129-1">
 </head>
 <body class="app-shell">
     {% set active = 'anime' %}
     {% include "_header.html" %}
-    <div class="page-search">
-        <input id="anime-search" class="search-input" type="search" placeholder="{{ 'Search anime...' if lang == 'en' else 'Buscar anime...' }}">
-    </div>
 
-    <main class="page stack">
-        <section class="panel">
-            <div class="panel__body">
-                <div class="section-header">
-                    <div>
-                        <h1 class="panel__title">Anime</h1>
-                        <p class="panel__subtle">{{ "Current season, top anime and official trailer or streaming links when available." if lang == "en" else "Temporada actual, top anime y enlaces oficiales de trailer y streaming cuando existen." }}</p>
-                    </div>
-                    <div class="actions">
-                        <button id="anime-season" class="button button--primary" type="button">{{ "Current season" if lang == "en" else "Temporada actual" }}</button>
-                        <button id="anime-top" class="button" type="button">Top</button>
-                    </div>
+    <main class="page stack anime-page">
+        <header class="panel">
+            <div class="panel__body anime-header">
+                <div>
+                    <h1 class="panel__title">Anime</h1>
+                    <p class="panel__subtle">{{ 'Browse the season, search for a title and see where to watch.' if lang == 'en' else 'Explora la temporada, busca un título y consulta dónde verlo.' }}</p>
                 </div>
+                <a class="button button--ghost" href="https://www.enma.lol/" target="_blank" rel="noopener noreferrer">{{ 'Open Enma ↗' if lang == 'en' else 'Abrir Enma ↗' }}</a>
             </div>
-        </section>
+        </header>
 
-        <section id="anime-grid" class="poster-grid"></section>
-    </main>
-
-    <div id="anime-modal" class="modal-overlay">
-        <div class="modal-panel modal-panel--wide">
-            <div class="catalog-modal">
-                <section class="catalog-modal__media">
-                    <div class="player-box player-box--cinema" id="anime-media-box"></div>
-                </section>
-                <section class="catalog-modal__info">
-                    <div class="detail-header">
-                        <div>
-                            <h2 id="anime-title">Anime</h2>
-                            <p id="anime-meta" class="muted"></p>
-                        </div>
-                        <button id="anime-close" class="button" type="button">{{ "Close" if lang == "en" else "Cerrar" }}</button>
-                    </div>
-                    <p id="anime-description" class="detail-description"></p>
-                    <section class="subtitle-box">
-                        <div class="section-header section-header--compact">
-                            <strong>{{ "Sources" if lang == "en" else "Fuentes" }}</strong>
-                            <span class="badge badge--neutral" id="anime-source-count">0</span>
-                        </div>
-                        <div id="anime-sources" class="source-list source-list--bounded"></div>
-                    </section>
-                </section>
+        <div class="anime-controls">
+            <form id="anime-search-form" class="anime-search" role="search">
+                <label for="anime-search">{{ 'Search anime' if lang == 'en' else 'Buscar anime' }}</label>
+                <div>
+                    <input id="anime-search" class="filter-input" type="search" maxlength="100" autocomplete="off">
+                    <button class="button button--primary" type="submit">{{ 'Search' if lang == 'en' else 'Buscar' }}</button>
+                </div>
+            </form>
+            <div class="anime-filters" role="group" aria-label="{{ 'Catalog views' if lang == 'en' else 'Vistas del catálogo' }}">
+                <button id="anime-season" class="button button--ghost" type="button" aria-pressed="true">{{ 'Current season' if lang == 'en' else 'Temporada actual' }}</button>
+                <button id="anime-top" class="button button--ghost" type="button" aria-pressed="false">{{ 'Top rated' if lang == 'en' else 'Mejor valorados' }}</button>
             </div>
         </div>
-    </div>
+
+        <div class="anime-feedback">
+            <p id="anime-status" class="muted" role="status"></p>
+            <button id="anime-retry" class="button button--compact" type="button" hidden>{{ 'Try again' if lang == 'en' else 'Reintentar' }}</button>
+        </div>
+        <section id="anime-grid" class="poster-grid" aria-label="{{ 'Anime catalog' if lang == 'en' else 'Catálogo de anime' }}"></section>
+    </main>
+
+    <dialog id="anime-modal" class="anime-dialog" role="dialog" aria-labelledby="anime-title">
+        <div class="anime-detail">
+            <div class="anime-detail__heading">
+                <div>
+                    <h2 id="anime-title">Anime</h2>
+                    <p id="anime-meta" class="muted"></p>
+                </div>
+                <button id="anime-close" class="button" type="button" autofocus>{{ 'Close' if lang == 'en' else 'Cerrar' }}</button>
+            </div>
+            <div class="anime-detail__body">
+                <div id="anime-media-box" class="anime-detail__art"></div>
+                <div class="stack">
+                    <p id="anime-description" role="status"></p>
+                    <div id="anime-sources" class="anime-links"></div>
+                </div>
+            </div>
+        </div>
+    </dialog>
 
     <script>window.APP_LANG = "{{ lang }}";</script>
-    <script defer src="/assets/js/anime.js"></script>
+    <script defer src="/assets/js/anime.js?v=20261129-1"></script>
 </body>
 </html>

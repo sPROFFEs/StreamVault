@@ -42,11 +42,12 @@ def test_local_catalog_route_serves_the_local_library(regression_client):
     assert "baseline-viewer" in response.text
 
 
-def test_registered_anime_route_keeps_external_redirect(regression_client):
+def test_registered_anime_route_shows_native_catalog_and_enma_link(regression_client):
     sign_in(regression_client)
     response = regression_client.get("/anime")
-    assert response.status_code == 302
-    assert response.headers["location"] == "https://www.enma.lol"
+    assert response.status_code == 200
+    assert 'id="anime-grid"' in response.text
+    assert 'href="https://www.enma.lol/"' in response.text
 
 
 @pytest.mark.parametrize("media_type,expected", [("movie", "movie"), ("series", "tv"), ("tv", "tv")])

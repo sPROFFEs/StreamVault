@@ -8,7 +8,7 @@
     {% include "_metadata.html" %}
     <link rel="stylesheet" href="/assets/css/app.css?v=20261126-1">
     <link rel="stylesheet" href="/assets/css/ui-extras.css?v=20261008-1">
-    <link rel="stylesheet" href="/assets/css/admin.css?v=20261008-2">
+    <link rel="stylesheet" href="/assets/css/admin.css?v=20261129-1">
     <link rel="stylesheet" href="/assets/css/updater.css?v=20261008-1">
     <link rel="stylesheet" href="/assets/css/operations.css?v=20261014-1">
 </head>
@@ -184,89 +184,7 @@
 
 
 
-        <section class="panel admin-tab-panel" id="user-manager-section" role="tabpanel" aria-labelledby="admin-tab-users" data-admin-panel="users" {% if selected_tab != 'users' %}hidden{% endif %}>
-            <div class="panel__body">
-                <div class="admin-section-heading">
-                    <div>
-                        <p class="admin-section-heading__eyebrow">ACCOUNTS</p>
-                        <h2 class="panel__title">{{ "Users & Access" if lang == "en" else "Usuarios y Accesos" }}</h2>
-                        <p class="panel__subtle">{{ "Create accounts, manage roles, and control who can download content." if lang == "en" else "Crea cuentas, gestiona roles y controla quién puede descargar." }}</p>
-                    </div>
-                </div>
-                
-                <div class="admin-users-grid">
-                    <!-- Create user -->
-                    <div class="um-section">
-                        <h3 class="um-section__title" style="margin-bottom:1rem; font-size:14px; font-weight:600; color:var(--text-muted)">{{ "Create account" if lang == "en" else "Crear cuenta" }}</h3>
-                        <form action="/admin/users/create" method="post" class="um-create-form" style="display:flex; flex-direction:column; gap:0.75rem;">
-                            <div class="um-field">
-                                <label for="um-username">{{ "Username" if lang == "en" else "Usuario" }}</label>
-                                <input id="um-username" class="filter-input" type="text" autocomplete="username" name="username" aria-describedby="um-username-help" required>
-                                <span id="um-username-help" class="field-hint">{{ "3–32 characters: letters, numbers, underscore, dot or hyphen. Start with a letter or number." if lang == "en" else "3–32 caracteres: letras, números, guion bajo, punto o guion. Empieza con letra o número." }}</span>
-                            </div>
-                            <div class="um-field">
-                                <label for="um-password">{{ "Password" if lang == "en" else "Contraseña" }}</label>
-                                <input id="um-password" class="filter-input" type="password" autocomplete="new-password" name="password" aria-describedby="um-password-help" required>
-                                <span id="um-password-help" class="field-hint">{{ "At least 8 characters, uppercase and lowercase letters, a number and a symbol." if lang == "en" else "Al menos 8 caracteres, mayúsculas y minúsculas, un número y un símbolo." }}</span>
-                            </div>
-                            <div class="um-perms" style="display:flex; gap:1rem; margin-top:0.5rem;">
-                                <label class="field-hint um-check"><input type="checkbox" name="is_admin" value="true"> {{ "Admin" if lang == "en" else "Admin" }}</label>
-                                <label class="field-hint um-check"><input type="checkbox" name="can_download" value="true"> {{ "Allow downloads" if lang == "en" else "Permitir descargas" }}</label>
-                            </div>
-                            <button class="button button--primary" type="submit" style="align-self:flex-start; margin-top:0.5rem;">{{ "Create Account" if lang == "en" else "Crear Cuenta" }}</button>
-                        </form>
-                    </div>
-
-                    <!-- User list -->
-                    <div class="um-section">
-                        <h3 class="um-section__title" style="margin-bottom:1rem; font-size:14px; font-weight:600; color:var(--text-muted)">{{ "Existing users" if lang == "en" else "Usuarios existentes" }}</h3>
-                        <div class="um-user-list" style="max-height: 400px; overflow-y: auto; padding-right: 1rem; display:flex; flex-direction:column; gap:1rem;">
-                            {% for u in users %}
-                            <div class="um-user-card" style="background:var(--surface2); padding:1rem; border-radius:var(--radius); border:1px solid var(--border);">
-                                <div class="um-user-card__head" style="display:flex; justify-content:space-between; margin-bottom:1rem;">
-                                    <div class="um-user-card__identity">
-                                        <strong style="font-size:15px;">{{ u.username }}</strong>
-                                    </div>
-                                    <div class="um-user-card__badges" style="display:flex; gap:0.5rem;">
-                                        {% if u.is_admin %}<span class="badge badge--warn">Admin</span>{% endif %}
-                                        {% if u.can_download %}<span class="badge badge--ok">{{ "Download" if lang == "en" else "Descarga" }}</span>{% endif %}
-                                    </div>
-                                </div>
-                                {% if u.username != username %}
-                                <div class="um-user-card__body">
-                                    <form action="/admin/users/update-state" method="post" class="um-perm-form" style="display:flex; flex-wrap:wrap; gap:1rem; align-items:center; margin-bottom:1rem;">
-                                        <input type="hidden" name="user_id" value="{{ u.id }}">
-                                        <label class="field-hint um-check"><input type="checkbox" name="is_admin" value="true" {% if u.is_admin %}checked{% endif %}> {{ "Admin" if lang == "en" else "Admin" }}</label>
-                                        <label class="field-hint um-check"><input type="checkbox" name="can_download" value="true" {% if u.can_download %}checked{% endif %} {% if u.is_admin %}disabled{% endif %}> {{ "Download" if lang == "en" else "Descarga" }}</label>
-                                        <label class="field-hint um-check"><input type="checkbox" name="is_active" value="true" {% if u.is_active %}checked{% endif %}> {{ "Active" if lang == "en" else "Activo" }}</label>
-                                        <button class="button button--compact" type="submit">{{ "Apply" if lang == "en" else "Aplicar" }}</button>
-                                    </form>
-                                    <div class="um-user-card__actions" style="display:flex; gap:0.5rem;">
-                                        <form action="/admin/users/reset-password" method="post" class="um-inline-form" style="display:flex; gap:0.5rem;">
-                                            <input type="hidden" name="user_id" value="{{ u.id }}">
-                                            <input class="filter-input filter-input--compact" type="password" name="new_password" autocomplete="new-password" aria-label="{{ ('New password for ' if lang == 'en' else 'Nueva contraseña para ') ~ u.username }}" placeholder="{{ 'New password' if lang == 'en' else 'Nueva contraseña' }}" required style="width:120px;">
-                                            <button class="button button--compact" type="submit">{{ "Reset" if lang == "en" else "Reset" }}</button>
-                                        </form>
-                                        <form action="/admin/users/delete" method="post" onsubmit="return confirm('{{ 'This user and their data will be deleted. Continue?' if lang == 'en' else 'Se eliminará este usuario y sus datos. ¿Continuar?' }}')">
-                                            <input type="hidden" name="user_id" value="{{ u.id }}">
-                                            <button class="button button--danger button--compact" type="submit">{{ "Delete" if lang == "en" else "Eliminar" }}</button>
-                                        </form>
-                                    </div>
-                                </div>
-                                {% else %}
-                                <div class="um-user-card__body">
-                                    <a class="button button--ghost" href="/settings#sec-account">{{ "Manage your password in Settings" if lang == "en" else "Gestiona tu contraseña en Ajustes" }}</a>
-                                </div>
-                                {% endif %}
-                            </div>
-                            {% endfor %}
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </section>
-
-
+        {% include "_admin_users.html" %}
         {% include "_admin_files.html" %}
         {% include "_admin_operations.html" %}
 
@@ -286,6 +204,7 @@
     <script>window.APP_LANG = "{{ lang }}";</script>
     <script defer src="/assets/js/admin-files.js?v=20261126-1"></script>
     <script defer src="/assets/js/admin.js?v=20261008-1"></script>
+    <script defer src="/assets/js/admin-users.js?v=20261129-1"></script>
     <script defer src="/assets/js/updater.js?v=20261014-1"></script>
     <script defer src="/assets/js/operations.js?v=20261127-1"></script>
 </body>

@@ -135,7 +135,7 @@ def safe_redirect_target(target: str, default: str = "/portal") -> str:
 
 
 def add_security_headers(response, request: Request):
-    if request.url.path.startswith(("/api/federation/", "/api/profiles", "/admin/api/")):
+    if request.url.path == "/admin" or request.url.path.startswith(("/api/federation/", "/api/profiles", "/admin/", "/anime/api/")):
         response.headers["Cache-Control"] = "private, no-store"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; "
@@ -188,7 +188,7 @@ async def enforce_security_boundary(request: Request, call_next):
             except Exception:
                 user = None
             if not user or not user.is_active:
-                if path.startswith("/api/"):
+                if path.startswith(("/api/", "/anime/api/")):
                     return add_security_headers(JSONResponse({"detail": "Authentication required"}, status_code=401), request)
                 next_path = quote(path + (f"?{request.url.query}" if request.url.query else ""), safe="")
                 return add_security_headers(RedirectResponse(f"/login?next={next_path}", status_code=303), request)
@@ -274,6 +274,7 @@ async def shutdown_event():
         "federation": federation.close_tasks(), "downloads": downloads.downloader_client.close(),
         "playback": downloads.close_playback_tasks(), "iptv": iptv.iptv_service.close(),
         "tmdb": asyncio.to_thread(tmdb_service.close), "torrentio": resolver.orchestrator.torrentio.close(),
+        "anime": anime.anime_service.close(),
     }
     if not admin.cloudflared_manager.external and not admin.cloudflared_manager.tunnel_url:
         services["tunnel"] = admin.cloudflared_manager.stop(disable=False)
@@ -530,18 +531,6 @@ async def media_detail_page(tmdb_id: str, request: Request, db: Session = Depend
         "tmdb_id": tmdb_id,
         "media_type": media_type,
     })
-
-@app.get("/anime")
-async def anime_page(request: Request, db: Session = Depends(get_db)):
-    """Página de anime"""
-    token = request.cookies.get("access_token")
-    if not token:
-        return RedirectResponse("/login")
-    username = auth.get_username_from_token(token)
-    user = auth.get_user_by_username(db, username)
-    if not user:
-        return RedirectResponse("/login")
-    return templates.TemplateResponse(request, "anime.html", {"request": request, "username": username, "is_admin": user.is_admin})
 
 @app.post("/logout")
 def logout():
