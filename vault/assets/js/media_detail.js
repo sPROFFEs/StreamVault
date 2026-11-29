@@ -12,7 +12,7 @@ const T = {
         download: "Download", fullscreen: "Fullscreen",
         noSynopsis: "No synopsis available.",
         movie: "Movie", series: "Series", unrated: "unrated",
-        seasonLabel: (n) => `Season ${n}`,
+        seasonLabel: (n) => n === 0 ? "Specials" : `Season ${n}`,
         episodeLabel: (n, t) => `E${n} · ${t}`,
         untitled: "Untitled",
         searchingSources: "Looking for sources…",
@@ -58,7 +58,7 @@ const T = {
         download: "Descargar", fullscreen: "Pantalla completa",
         noSynopsis: "Sin sinopsis disponible.",
         movie: "Pelicula", series: "Serie", unrated: "sin rating",
-        seasonLabel: (n) => `Temporada ${n}`,
+        seasonLabel: (n) => n === 0 ? "Especiales" : `Temporada ${n}`,
         episodeLabel: (n, t) => `E${n} · ${t}`,
         untitled: "Sin titulo",
         searchingSources: "Buscando fuentes…",
@@ -368,15 +368,16 @@ async function fetchItem() {
 async function loadSeasons() {
     el.seasonSelect.innerHTML = `<option>${T.loading}</option>`;
     try {
-        const data = state.item;
-        const seasons = (data.seasons || []).filter(s => Number.isInteger(s.season_number) && s.season_number >= 0);
+        const params = new URLSearchParams(window.location.search);
+        const requestedSeason = params.get("s");
+        const knownSeasons = (state.item.seasons || []).filter(s => Number.isInteger(s.season_number) && s.season_number >= 0);
+        const showSpecials = requestedSeason === "0" || !knownSeasons.some(s => s.season_number > 0);
+        const seasons = knownSeasons.filter(s => s.season_number > 0 || showSpecials);
         el.seasonSelect.innerHTML = seasons.map(s =>
             `<option value="${s.season_number}">${T.seasonLabel(s.season_number)}</option>`
         ).join("");
 
-        const params = new URLSearchParams(window.location.search);
-        const qs = params.get("s");
-        if (seasons.some(season => String(season.season_number) === qs)) el.seasonSelect.value = qs;
+        if (seasons.some(season => String(season.season_number) === requestedSeason)) el.seasonSelect.value = requestedSeason;
         else if (seasons.some(season => season.season_number === 1)) el.seasonSelect.value = "1";
 
         await loadEpisodes(params.get("e"));

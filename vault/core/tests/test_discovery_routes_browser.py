@@ -221,6 +221,27 @@ def test_detail_error_retry_and_metadata_request_count(discovery_page):
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
 
 
+@pytest.mark.parametrize(
+    'seasons, query, labels, episode',
+    [
+        pytest.param([0, 1], '', ['Season 1'], 'E1 · Pilot', id='regular-series'),
+        pytest.param([0, 1], '&s=0&e=2', ['Specials', 'Season 1'], 'E2 · Special clip', id='direct-link'),
+        pytest.param([0], '', ['Specials'], 'E1 · Bonus', id='specials-only'),
+    ],
+)
+def test_series_specials_in_season_selector(discovery_page, seasons, query, labels, episode):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/tmdb/tv/7'] = {
+        **ui.movie, 'seasons': [{'season_number': number} for number in seasons],
+    }
+    ui.payloads['/api/tmdb/tv/7/season/0'] = {'episodes': [
+        {'episode_number': 1, 'name': 'Bonus'}, {'episode_number': 2, 'name': 'Special clip'},
+    ]}
+    page.goto(f'https://streamvault.test/media/7?type=tv{query}')
+    expect(page.locator('#episode-select option:checked')).to_have_text(episode)
+    expect(page.locator('#season-select option')).to_have_text(labels)
+
+
 def test_long_playback_labels_stay_inside_their_fields(discovery_page):
     ui, page = discovery_page, discovery_page.page
     episode_name = "LetYouDown_" * 30
