@@ -1,6 +1,6 @@
 // Only public static assets are cached. Device media is explicitly saved in IDB.
-importScripts("/assets/js/offline-store.js?v=20261024-1");
-const CACHE_NAME = "streamvault-shell-v10";
+importScripts("/assets/js/offline-store.js?v=20261202-3");
+const CACHE_NAME = "streamvault-shell-v11";
 const APP_SHELL = [
   "/assets/icon.png",
   "/assets/favicon.ico",
@@ -18,8 +18,8 @@ const APP_SHELL = [
   "/assets/fonts/dm-sans-600.woff2",
   "/assets/offline.html",
   "/assets/css/offline.css?v=20261024-1",
-  "/assets/js/offline-store.js?v=20261024-1",
-  "/assets/js/offline-ui.js?v=20261202-2",
+  "/assets/js/offline-store.js?v=20261202-3",
+  "/assets/js/offline-ui.js?v=20261202-3",
 ];
 
 self.addEventListener("install", (event) => {

@@ -48,7 +48,9 @@ const state = {
     generation: 0,
     controller: null,
     favoritesLoaded: false,
-    downloads: null,
+    hasMore: false,
+    failedPage: false,
+    metadataQueue: Promise.resolve(),
 };
 
 const elements = {
@@ -76,7 +78,7 @@ async function boot() {
 
     if (elements.typeFilter) elements.typeFilter.value = state.mediaType;
     if (elements.viewFilter) elements.viewFilter.value = state.view;
-    if (elements.sortFilter) elements.sortFilter.value = state.sortBy;
+    updateSortOptions();
     if (elements.search) elements.search.value = state.query;
 
     elements.typeFilter?.addEventListener("change", onTypeChange);
@@ -87,7 +89,10 @@ async function boot() {
     elements.loadMoreButton?.addEventListener("click", loadMore);
 
     elements.empty.querySelector("button")?.addEventListener("click", resetFilters);
-    document.getElementById("retry-catalog")?.addEventListener("click", () => loadCatalog(true));
+    document.getElementById("retry-catalog")?.addEventListener("click", () => {
+        if (state.failedPage) loadMore();
+        else loadCatalog(true);
+    });
     elements.refreshButton.onclick = () => loadCatalog(true);
     elements.genreFilter.disabled = state.view !== "discover";
     // Genres and results do not depend on one another.
@@ -136,7 +141,10 @@ async function loadCatalog(force = false) {
     const signal = state.controller.signal;
     state.loadingMore = false;
     state.page = 1;
-    if (force) { state.favoritesLoaded = false; state.downloads = null; }
+    state.hasMore = false;
+    state.failedPage = false;
+    state.metadataQueue = Promise.resolve();
+    if (force) state.favoritesLoaded = false;
     const filters = { ...state };
     const retrying = document.activeElement?.id === "retry-catalog";
     showLoading();
@@ -146,12 +154,15 @@ async function loadCatalog(force = false) {
             await loadFavorites(signal);
             items = getFavoriteItems();
         } else if (filters.view === "downloads") {
-            items = await loadDownloadedItems(filters, signal);
+            const result = await loadDownloadedPage(filters, 1, signal);
+            if (generation !== state.generation) return;
+            items = result.items;
+            state.hasMore = result.hasMore;
         } else {
             items = await loadDiscoverItems(filters, signal);
         }
         if (generation !== state.generation) return;
-        renderCatalog(filters.view === "downloads" ? filterItems(items, filters) : items);
+        renderCatalog(items);
         if (retrying) (elements.grid.querySelector("a") || elements.search).focus();
     } catch (error) {
         if (generation !== state.generation || error.name === "AbortError") return;
@@ -176,89 +187,92 @@ function showLoading() {
     elements.loadMoreButton.textContent = LANG === "es" ? "Cargar más" : "Load more";
 }
 
-async function loadDownloadedItems(filters, signal) {
-    let data = state.downloads;
-    if (!data) {
-        data = { movies: [], series: [] };
-        let page = 1;
-        let pages = 1;
-        do {
-            const result = await requestJSON(`/api/downloads/library?origin=all&page=${page}&page_size=200`, signal);
-            if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-            data.movies.push(...(result.movies || []));
-            data.series.push(...(result.series || []));
-            pages = result.pages || 1;
-            page += 1;
-        } while (page <= pages);
-        // Publish only complete snapshots; failed or aborted pages must be retried.
-        state.downloads = data;
-    }
-    const group = filters.mediaType === "tv" ? (data.series || []) : (data.movies || []);
-    const filtered = filterItems(group, filters);
-    const deduped = filters.mediaType === "tv" ? deduplicateSeries(filtered) : filtered;
-    return batchEnrich(deduped, 4, filters.mediaType, signal);
+async function loadDownloadedPage(filters, page, signal) {
+    const isSeries = filters.mediaType === "tv";
+    const params = new URLSearchParams({
+        origin: "all", media_type: isSeries ? "series" : "movie", sort: filters.sortBy,
+        page, page_size: 40,
+    });
+    if (filters.query) params.set("q", filters.query);
+    const data = await requestJSON(`/api/downloads/library?${params}`, signal);
+    const items = (isSeries ? data.series : data.movies) || [];
+    return {items: isSeries ? groupDownloadedEpisodes(items) : items, hasMore: page < Number(data.pages || 1)};
 }
 
-/** Collapse multiple episodes of the same show into a single catalog entry.
- *  Keeps episode_count and representative episode info for display.
- *  Normalizes titles so "Show.Name" and "Show Name" are treated as the same. */
-function deduplicateSeries(episodes) {
-    const byTitle = new Map();
-    const normalize = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
-    for (const ep of episodes) {
-        const rawTitle = (ep.title || ep.name || "").trim();
-        if (!rawTitle) continue;
-        const key = normalize(rawTitle);
-        if (!byTitle.has(key)) {
-            byTitle.set(key, { ...ep, title: rawTitle, episode_count: 1 });
-        } else {
-            byTitle.get(key).episode_count += 1;
+const normalizeTitle = value => String(value || "").normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+
+function groupDownloadedEpisodes(episodes) {
+    const shows = new Map();
+    for (const episode of episodes) {
+        const title = episode.title || episode.name;
+        const key = episode.series_key || (episode.tmdb_id ? `tmdb:${episode.tmdb_id}` :
+            `title:${episode.year || ""}:${normalizeTitle(title) || title || episode.relative_path}`);
+        if (!shows.has(key)) shows.set(key, {item: {...episode, title, series_key: key}, numbers: new Set()});
+        const show = shows.get(key);
+        const numbers = episode.episode_numbers?.length ? episode.episode_numbers : [episode.episode_number];
+        for (const number of numbers) {
+            if (Number.isInteger(number)) show.numbers.add(`${episode.season_number ?? 1}:${number}`);
         }
     }
-    return [...byTitle.values()];
+    return [...shows.values()].map(({item, numbers}) => ({...item, episode_count: numbers.size}));
 }
 
-async function batchEnrich(items, concurrency, mediaType, signal) {
-    const results = [];
-    for (let i = 0; i < items.length; i += concurrency) {
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-        const batch = items.slice(i, i + concurrency);
-        results.push(...await Promise.all(batch.map(item => enrichDownloadedItem(item, mediaType, signal))));
-    }
-    return results;
+function hydrateDownloadedCards(items, cards) {
+    const signal = state.controller.signal;
+    const generation = state.generation;
+    const pending = items.filter(item => !item.poster_path && !item.poster_url);
+    state.metadataQueue = state.metadataQueue.then(async () => {
+        for (let i = 0; i < pending.length && !signal.aborted; i += 4) {
+            await Promise.all(pending.slice(i, i + 4).map(async item => {
+                const enriched = await enrichDownloadedItem(item, signal);
+                if (enriched === item || signal.aborted || generation !== state.generation) return;
+                const key = catalogKey(item);
+                const card = cards.get(key);
+                if (!card?.isConnected) return;
+                state.items.set(key, enriched);
+                // Keep the link itself so keyboard and remote focus survive artwork updates.
+                const updated = renderCard(enriched);
+                for (const name of ["href", "aria-label", "data-id"]) card.setAttribute(name, updated.getAttribute(name));
+                card.replaceChildren(...updated.childNodes);
+            }));
+        }
+    });
 }
 
-async function enrichDownloadedItem(item, mediaType, signal) {
+async function enrichDownloadedItem(item, signal) {
+    const type = state.mediaType;
+    const query = item.title || item.name;
+    const year = Number(item.year) || null;
+    const id = item.tmdb_id || item.id;
+    if (!id && !query) return item;
+    const cacheKey = id ? `library:${TMDB_LANG}:${type}:${id}` :
+        `library:${TMDB_LANG}:${type}:${query}:${year || ""}`;
     try {
-        const itemYear = item.year || null;
-        const cacheKey = `${TMDB_LANG}:${mediaType}:${item.title}:${itemYear || "none"}`;
+        let metadata;
         if (TMDB_CACHE.has(cacheKey)) {
-            const metadata = TMDB_CACHE.get(cacheKey);
-            return metadata ? { ...metadata, ...item, id: metadata.id, poster_path: metadata.poster_path } : item;
+            metadata = TMDB_CACHE.get(cacheKey);
+        } else {
+            const params = new URLSearchParams({lang: TMDB_LANG});
+            if (id) {
+                metadata = await requestJSON(`/api/tmdb/${type}/${id}?${params}`, signal);
+                if (Number(metadata.id) !== Number(id)) return item;
+            } else {
+                params.set("q", query);
+                if (year) params.set("year", year);
+                const results = normalizeResults(await requestJSON(`/api/tmdb/search/${type}?${params}`, signal));
+                const titleKey = normalizeTitle(query);
+                const matches = new Map();
+                for (const candidate of results) {
+                    const date = candidate.release_date || candidate.first_air_date || "";
+                    const names = [candidate.title, candidate.name, candidate.original_title, candidate.original_name];
+                    if (candidate.id && names.some(name => name && normalizeTitle(name) === titleKey) &&
+                        (!year || Number(date.slice(0, 4)) === year)) matches.set(candidate.id, candidate);
+                }
+                metadata = matches.size === 1 ? matches.values().next().value : null;
+            }
+            if (!signal.aborted) TMDB_CACHE.set(cacheKey, metadata);
         }
-        let endpoint = `/api/tmdb/search/${mediaType}?q=${encodeURIComponent(item.title)}&lang=${encodeURIComponent(TMDB_LANG)}`;
-        if (itemYear) {
-            endpoint += `&year=${itemYear}`;
-        }
-        const results = normalizeResults(await requestJSON(endpoint, signal));
-        const normalized = (value) => String(value || "").toLocaleLowerCase().replace(/[^a-z0-9]+/g, "");
-        
-        let metadata = null;
-        if (itemYear) {
-            metadata = results.find((candidate) => {
-                const candDate = candidate.release_date || candidate.first_air_date || "";
-                const candYear = candDate ? parseInt(candDate.slice(0, 4), 10) : null;
-                return normalized(candidate.title || candidate.name) === normalized(item.title) && candYear === itemYear;
-            });
-        }
-        if (!metadata) {
-            metadata = results.find((candidate) =>
-                normalized(candidate.title || candidate.name) === normalized(item.title)
-            ) || results[0];
-        }
-
-        TMDB_CACHE.set(cacheKey, metadata || null);
-        return metadata ? { ...metadata, ...item, id: metadata.id, poster_path: metadata.poster_path } : item;
+        return metadata ? {...metadata, ...item, id: metadata.id, poster_path: metadata.poster_path} : item;
     } catch (_) {
         return item;
     }
@@ -273,7 +287,7 @@ function filterItems(items, filters) {
     return result;
 }
 
-async function loadDiscoverItems(filters = state, signal) {
+async function loadDiscoverItems(filters = state, signal, page = state.page) {
     const langParam = `lang=${encodeURIComponent(TMDB_LANG)}`;
     if (filters.query) {
         const items = normalizeResults(await requestJSON(`/api/tmdb/search/${filters.mediaType}?q=${encodeURIComponent(filters.query)}&${langParam}`, signal));
@@ -282,7 +296,7 @@ async function loadDiscoverItems(filters = state, signal) {
     }
     let sortField = filters.sortBy || "popularity.desc";
     if (sortField === "primary_release_date.desc" && filters.mediaType === "tv") sortField = "first_air_date.desc";
-    let endpoint = `/api/tmdb/discover/${filters.mediaType}?sort_by=${encodeURIComponent(sortField)}&page=${state.page}&${langParam}`;
+    let endpoint = `/api/tmdb/discover/${filters.mediaType}?sort_by=${encodeURIComponent(sortField)}&page=${page}&${langParam}`;
     if (filters.genre) endpoint += `&with_genres=${encodeURIComponent(filters.genre)}`;
     if (filters.sortBy === "vote_average.desc") endpoint += "&vote_count.gte=100";
     return normalizeResults(await requestJSON(endpoint, signal));
@@ -294,21 +308,32 @@ function normalizeResults(payload) {
 }
 
 async function loadMore() {
-    if (state.loadingMore || state.view !== "discover" || state.query) return;
+    const downloaded = state.view === "downloads";
+    if (state.loadingMore || !(downloaded ? state.hasMore : state.view === "discover" && !state.query)) return;
     state.loadingMore = true;
     const generation = state.generation;
-    state.page += 1;
+    const nextPage = state.page + 1;
+    const trigger = document.activeElement;
+    const signal = state.controller.signal;
     elements.grid.setAttribute("aria-busy", "true");
     elements.loadMoreButton.disabled = true;
     try {
-        const items = await loadDiscoverItems({ ...state }, state.controller.signal);
+        const result = downloaded ? await loadDownloadedPage(state, nextPage, signal) :
+            {items: await loadDiscoverItems({...state}, signal, nextPage)};
         if (generation !== state.generation) return;
-        appendCatalog(items);
-        elements.loadMoreButton.hidden = items.length < 20;
+        state.page = nextPage;
+        const firstNewCard = appendCatalog(result.items);
+        state.hasMore = downloaded ? result.hasMore : result.items.length >= 20;
+        elements.loadMoreButton.hidden = !state.hasMore;
+        state.failedPage = false;
         document.getElementById("browse-error").hidden = true;
+        if ((trigger === elements.loadMoreButton || trigger?.id === "retry-catalog") &&
+            (document.activeElement === trigger || document.activeElement === document.body)) {
+            (firstNewCard || elements.grid.querySelector("a") || elements.search).focus({preventScroll: true});
+        }
     } catch (error) {
         if (generation !== state.generation || error.name === "AbortError") return;
-        state.page -= 1;
+        state.failedPage = true;
         document.getElementById("browse-error").hidden = false;
     } finally {
         if (generation === state.generation) {
@@ -361,8 +386,24 @@ function onSortChange() {
     loadCatalog();
 }
 
+function defaultSort() {
+    return state.view === "downloads" ? "recent" : "popularity.desc";
+}
+
+function updateSortOptions() {
+    const downloaded = state.view === "downloads";
+    for (const option of elements.sortFilter.options) {
+        option.hidden = option.disabled = option.hasAttribute("data-library-sort") !== downloaded;
+    }
+    if (!Array.from(elements.sortFilter.options).some(option => option.value === state.sortBy && !option.disabled)) {
+        state.sortBy = defaultSort();
+    }
+    elements.sortFilter.value = state.sortBy;
+}
+
 function onViewChange() {
     state.view = elements.viewFilter.value;
+    updateSortOptions();
     elements.genreFilter.disabled = state.view !== "discover";
     updateQueryString();
     loadCatalog();
@@ -387,14 +428,13 @@ function updateQueryString() {
     params.set("type", state.mediaType);
     params.set("view", state.view);
     if (state.genre) params.set("genre", state.genre);
-    if (state.sortBy && state.sortBy !== "popularity.desc") params.set("sort", state.sortBy);
+    if (state.sortBy && state.sortBy !== defaultSort()) params.set("sort", state.sortBy);
     if (state.query) params.set("q", state.query);
     window.history.replaceState({ ...history.state }, "", `${window.location.pathname}?${params.toString()}`);
 }
 
 function renderCatalog(items) {
     state.items.clear();
-    items.forEach((item) => state.items.set(String(item.id || item.relative_path), item));
 
     elements.resultsTitle.textContent = state.view === "favorites"
         ? TEXT.favorites : state.view === "downloads" ? TEXT.downloads : TEXT.catalog;
@@ -412,15 +452,29 @@ function renderCatalog(items) {
     }
 
     elements.empty.hidden = true;
-    elements.grid.replaceChildren(...items.map(renderCard));
-    elements.loadMoreButton.hidden = state.view !== "discover" || !!state.query || items.length < 20;
+    elements.grid.replaceChildren();
+    appendCatalog(items);
+    elements.loadMoreButton.hidden = state.view === "downloads" ? !state.hasMore :
+        state.view !== "discover" || !!state.query || items.length < 20;
+}
+
+function catalogKey(item) {
+    return String(item.series_key || item.relative_path || item.id);
 }
 
 function appendCatalog(items) {
-    const unique = items.filter((item) => !state.items.has(String(item.id)));
-    unique.forEach((item) => state.items.set(String(item.id), item));
-    elements.grid.append(...unique.map(renderCard));
+    const cards = new Map(), added = [];
+    for (const item of items) {
+        const key = catalogKey(item);
+        if (state.items.has(key)) continue;
+        state.items.set(key, item);
+        cards.set(key, renderCard(item));
+        added.push(item);
+    }
+    elements.grid.append(...cards.values());
+    if (state.view === "downloads") hydrateDownloadedCards(added, cards);
     elements.resultsCount.textContent = `${state.items.size} ${LANG === "es" ? "resultados" : "results"}`;
+    return cards.values().next().value;
 }
 
 function renderCard(item) {
@@ -449,7 +503,7 @@ document.addEventListener("DOMContentLoaded", boot);
 
 
 function resetFilters() {
-    state.query = ""; state.genre = ""; state.sortBy = "popularity.desc";
+    state.query = ""; state.genre = ""; state.sortBy = defaultSort();
     elements.search.value = ""; elements.genreFilter.value = ""; elements.sortFilter.value = state.sortBy;
     updateQueryString(); loadCatalog(); elements.search.focus();
 }
@@ -458,7 +512,7 @@ function rememberCatalog(card) {
     try {
         sessionStorage.setItem("sv_catalog_return", JSON.stringify({
             url: location.pathname + location.search, detail: card.getAttribute("href"),
-            focus: card.getAttribute("href"), scroll: scrollY, page: state.page,
+            focus: card.getAttribute("href"), scroll: scrollY, page: state.page, hasMore: state.hasMore,
             items: [...state.items.values()], time: Date.now(),
         }));
     } catch (_) {}
@@ -468,8 +522,10 @@ function restoreCatalog() {
     try {
         const saved = JSON.parse(sessionStorage.getItem("sv_catalog_return"));
         if (!saved || saved.url !== location.pathname + location.search || Date.now() - saved.time > 300000) return false;
-        renderCatalog(saved.items); state.page = saved.page;
+        state.page = saved.page;
+        state.hasMore = saved.hasMore;
         state.controller = new AbortController();
+        renderCatalog(saved.items);
         elements.grid.setAttribute("aria-busy", "false");
         requestAnimationFrame(() => {
             const card = [...elements.grid.querySelectorAll("a")].find(a => a.getAttribute("href") === saved.focus);

@@ -367,6 +367,27 @@ def test_library_index_paginates_grouped_shows_without_splitting_episodes(tmp_pa
     assert {item["episode_number"] for item in items} == {1, 2}
 
 
+def test_existing_library_index_paginates_homonymous_shows_by_identity(tmp_path):
+    from services.media_index import LibraryIndex
+
+    root = tmp_path / "downloads"
+    root.mkdir()
+    index = LibraryIndex(root, tmp_path / "index.sqlite3")
+    for season, tmdb_id in [(1, 21), (2, 22)]:
+        filename = f"Show.S{season:02}E01.mkv"
+        (root / filename).write_bytes(b"media")
+        index.set_override(filename, {"title": "Show", "tmdb_id": tmdb_id, "media_type": "series",
+                                      "season_number": season, "episode_numbers": [1]})
+    index.reconcile()
+    with index.connect() as db:
+        db.execute("UPDATE entries SET group_key='series:show'")
+        db.execute("PRAGMA user_version=0")
+    reopened = LibraryIndex(root, index.path)
+    pages = [reopened.page("", "series", "title", page, 1) for page in (1, 2)]
+    assert [page[1:] for page in pages] == [(1, 2, 2), (2, 2, 2)]
+    assert {items[0]["tmdb_id"] for items, *_ in pages} == {21, 22}
+
+
 def test_startup_recovery_preserves_a_job_with_a_live_disk_reservation(tmp_path, monkeypatch):
     from config import settings
     from services.storage_reservations import reserve_space

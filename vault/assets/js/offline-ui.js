@@ -147,6 +147,7 @@
 
     const $ = id => document.getElementById(id);
     let entries = [], current = null, returnFocus = null, lastSaved = 0;
+    let libraryProgressChanged = false;
     let trackUrls = [], coverUrls = [], detailUrls = [], cueTimes = new WeakMap(), trackOffsets = new WeakMap(), mediaEvents;
     let subtitleSyncControls;
     const subtitleSync = {
@@ -187,10 +188,15 @@
         if (!current) return Promise.resolve();
         const video = $('offline-video');
         const subtitle = current.subtitles?.[Number($('offline-subtitle-select').value)];
-        const loaded = video.hasAttribute('src') && video.readyState > 0;
-        const values = {progress_seconds: loaded ? (video.ended ? 0 : video.currentTime) : (current.playback?.progress_seconds || 0),
-            subtitle_language: subtitle?.language || "off", subtitle_size: Number($('offline-subtitle-size').value),
+        const values = {subtitle_language: subtitle?.language || "off", subtitle_size: Number($('offline-subtitle-size').value),
             subtitle_offset: Number($('offline-subtitle-offset').value), rate: video.playbackRate};
+        const progress = video.ended ? 0 : video.currentTime;
+        if (video.hasAttribute('src') && video.played.length && Number.isFinite(progress) &&
+            progress !== (current.playback?.progress_seconds || 0)) {
+            values.progress_seconds = progress;
+            current.last_played_at = Date.now();
+            libraryProgressChanged = true;
+        }
         current.playback = {...current.playback, ...values};
         return SVOffline.updatePlayback(current.id, values).catch(() => {});
     }
@@ -212,6 +218,13 @@
         exitFullscreen(); stopVideo(); revoke(detailUrls); current = null;
         $('offline-player-panel').hidden = true;
         $('offline-library').hidden = false;
+        if (libraryProgressChanged) {
+            const group = returnFocus?.closest('[data-offline-group]')?.dataset.offlineGroup;
+            const selector = returnFocus?.classList.contains('offline-cover') ? '.offline-cover' : '[data-offline-play]';
+            renderLibrary();
+            const row = Array.from($('offline-list').children).find(item => item.dataset.offlineGroup === group);
+            returnFocus = row?.querySelector(selector) || $('offline-search');
+        }
         returnFocus?.focus({preventScroll: true});
     }
     function applySubtitles() {
@@ -323,6 +336,7 @@
         $('offline-subtitle-select').value = index < 0 ? 'off' : String(index);
     }
     function renderLibrary() {
+        libraryProgressChanged = false;
         revoke(coverUrls); $('offline-list').replaceChildren();
         const query = $('offline-search').value.trim().toLocaleLowerCase(), filter = $('offline-type').value;
         const groups = new Map();
@@ -335,19 +349,25 @@
         $('offline-empty').hidden = groups.size > 0;
         $('offline-empty').textContent = entries.length ? text.noResults : text.empty;
         $('offline-count').textContent = `${groups.size} ${text.savedItems}`;
-        for (const group of groups.values()) {
+        for (const [key, group] of groups) {
             const inProgress = group.filter(item => item.status === 'complete' && item.playback?.progress_seconds > 0);
             const entry = inProgress.sort((a, b) => (b.last_played_at || 0) - (a.last_played_at || 0))[0]
                 || [...group].sort((a, b) => seasonOf(a) - seasonOf(b) || episodeOf(a) - episodeOf(b))[0];
             const row = node('article', '', 'offline-item'), info = node('div', '', 'offline-item__info'), actions = node('div', '', 'offline-actions');
+            row.dataset.offlineGroup = key;
             const cover = button('', () => { returnFocus = cover; showDetail(entry); });
             cover.className = 'offline-cover'; cover.setAttribute('aria-label', `${text.details} · ${entry.title}`);
             cover.disabled = entry.status !== 'complete'; picture(cover, entry, coverUrls);
             info.append(node('h2', entry.title), node('p', [entry.year, kind(entry) === 'series' ? `${new Set(group.map(item => `${seasonOf(item)}:${episodeOf(item)}`)).size} ${text.episodes}` : text.movies,
                 bytes(group.reduce((sum, item) => sum + item.size_bytes, 0))].filter(Boolean).join(' · ')));
             if (inProgress.length && entry.episode) info.append(node('p', `${text.continue} · ${entry.episode}`));
-            if (entry.status === 'complete') actions.append(button(entry.playback?.progress_seconds > 0 ? text.continue : text.play, event => { returnFocus = event.currentTarget; showDetail(entry, true); }));
-            else info.append(node('p', text.partial));
+            if (entry.status === 'complete') {
+                const play = button(entry.playback?.progress_seconds > 0 ? text.continue : text.play, () => {
+                    returnFocus = play; showDetail(entry, true);
+                });
+                play.dataset.offlinePlay = '';
+                actions.append(play);
+            } else info.append(node('p', text.partial));
             const remove = button(text.remove, () => {
                 confirmRemoval(group);
             });

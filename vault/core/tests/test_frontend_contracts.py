@@ -66,16 +66,12 @@ def test_browse_honors_favorites_deep_link():
 
 def test_catalog_uses_flat_1flex_style_layout():
     template = (PROJECT_ROOT / "core/templates/browse.html").read_text()
-    script = (PROJECT_ROOT / "assets/js/browse.js").read_text()
 
     assert 'class="browse-hero"' in template
     assert '<section class="panel">' not in template
     assert 'id="load-more-button"' in template
-    assert "page=${state.page}" in script
-    assert "appendCatalog" in script
     assert '/assets/js/browse.js?v=' in template
     assert 'value="downloads"' in template
-    assert "loadDownloadedItems" in script
 
 
 def test_home_uses_content_rails_without_duplicate_carousel():

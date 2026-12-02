@@ -48,6 +48,7 @@ from services.storage_policy import ensure_download_space
 from services.storage_maintenance import PlaybackFileResponse, protect_cache, reserve_cache_space, touch_cache
 from services.storage_reservations import reserve_space_async
 from services.media_index import get_index
+from services.media_identity import library_series_key, normalized_title
 from services.media_response import media_file_response
 from services.media_work import active_playback_conversion, idle_cache_work
 from services.subtitle_content import subtitle_bytes_to_vtt as _subtitle_bytes_to_vtt, download_subtitle, MAX_SUBTITLE_BYTES, SubtitleTooLarge
@@ -465,10 +466,13 @@ def _filter_library_items(items: list[dict], query: str) -> list[dict]:
     normalized_query = query.strip().casefold()
     if not normalized_query:
         return items
+    title_key = normalized_title(normalized_query)
     return [
         item for item in items
-        if normalized_query in item.get("name", "").casefold()
-        or normalized_query in item.get("title", "").casefold()
+        if normalized_query in (item.get("name") or "").casefold()
+        or normalized_query in (item.get("title") or "").casefold()
+        or title_key and any(title_key in normalized_title(item.get(field))
+                             for field in ("title", "original_title", "localized_title"))
     ]
 
 
@@ -480,7 +484,7 @@ def _paginate_library_items(
     entry_order: list[tuple[str, str]] = []
     for item in items:
         if item["media_type"] == "series":
-            key = ("series", item.get("title", "").casefold())
+            key = ("series", library_series_key(item))
         else:
             key = ("movie", item["relative_path"])
         if key not in grouped_items:
@@ -551,12 +555,12 @@ async def list_downloaded_files(
         paginated, safe_page, pages = _paginate_library_items(matching_items, page, page_size, sort)
         used_bytes = await asyncio.to_thread(get_path_size_bytes, downloads_dir, max_age=60)
 
-    paginated = ([item for item in paginated if item["media_type"] == "movie"] +
-                 [item for item in paginated if item["media_type"] == "series"])
+    movies = [item for item in paginated if item["media_type"] == "movie"]
+    series = [{**item, "series_key": library_series_key(item)} for item in paginated if item["media_type"] == "series"]
     return {
-        "movies": [m for m in paginated if m.get("media_type") == "movie"],
-        "series": [s for s in paginated if s.get("media_type") == "series"],
-        "files": paginated,
+        "movies": movies,
+        "series": series,
+        "files": movies + series,
         "page": safe_page,
         "pages": pages,
         "page_size": page_size,

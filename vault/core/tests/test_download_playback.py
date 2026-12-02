@@ -113,6 +113,18 @@ def test_library_page_keeps_an_entire_series_together():
     assert {item["episode_number"] for item in second_page} == set(range(1, 71))
 
 
+def test_federated_library_keeps_homonymous_series_separate():
+    episodes = [
+        {"media_type": "series", "relative_path": f"node:{index}", "title": title, "tmdb_id": identifier}
+        for index, (title, identifier) in enumerate([("Show", 21), ("Show", 22), ("Localized show", 21)])
+    ]
+    first, _, pages = downloads._paginate_library_items(episodes, 1, 1)
+    second, _, _ = downloads._paginate_library_items(episodes, 2, 1)
+    assert pages == 2
+    assert first == [episodes[0], episodes[2]]
+    assert second == [episodes[1]]
+
+
 def test_library_search_finds_numeric_episodes_by_show_title():
     episode = {
         "media_type": "series",

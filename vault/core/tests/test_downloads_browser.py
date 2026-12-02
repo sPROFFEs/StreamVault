@@ -84,6 +84,16 @@ def test_downloads_page_loads_and_recovers(compatibility):
             expect(page.locator("#library-count")).to_have_text("1", timeout=7000)
             expect(page.locator("#library-list")).to_contain_text("Example")
             expect(page.locator("#library-error")).to_be_hidden()
+            if compatibility == "current":
+                action = page.locator('#library-list [data-play]')
+                action.focus()
+                page.evaluate('window.originalAction = document.activeElement')
+                page.evaluate('loadFiles()')
+                assert page.evaluate('document.activeElement === window.originalAction')
+                movie['title'] = 'Renamed movie'
+                page.evaluate('loadFiles()')
+                expect(page.locator('#library-list')).to_contain_text('Renamed movie')
+                expect(action).to_be_focused()
             if compatibility == "recent":
                 recent = page.locator('#recent-list').get_by_role('link', name='View file')
                 expect(recent).to_be_visible()

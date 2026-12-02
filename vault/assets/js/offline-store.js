@@ -55,8 +55,12 @@
             const table = tx.objectStore("entries"), request = table.get(id);
             request.onsuccess = () => {
                 // Never resurrect a copy removed in another tab.
-                if (request.result?.status === "complete") table.put({...request.result,
-                    playback: {...request.result.playback, ...playback}, last_played_at: Date.now()});
+                const entry = request.result;
+                if (entry?.status !== "complete") return;
+                const advanced = playback.progress_seconds !== undefined &&
+                    playback.progress_seconds !== (entry.playback?.progress_seconds || 0);
+                table.put({...entry, playback: {...entry.playback, ...playback},
+                    ...(advanced ? {last_played_at: Date.now()} : {})});
             };
         });
     }

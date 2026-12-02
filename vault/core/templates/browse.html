@@ -44,6 +44,9 @@
                     <option value="popularity.desc">{{ "Popular" if lang == "en" else "Populares" }}</option>
                     <option value="vote_average.desc">{{ "Top rated" if lang == "en" else "Mejor valoradas" }}</option>
                     <option value="primary_release_date.desc">{{ "Newest" if lang == "en" else "Más recientes" }}</option>
+                    <option value="recent" data-library-sort hidden disabled>{{ "Recently added" if lang == "en" else "Añadidos recientemente" }}</option>
+                    <option value="title" data-library-sort hidden disabled>{{ "Title" if lang == "en" else "Título" }}</option>
+                    <option value="size" data-library-sort hidden disabled>{{ "Largest" if lang == "en" else "Mayor tamaño" }}</option>
                 </select>
             </label>
             <label class="browse-search">
@@ -81,6 +84,6 @@
 
     <script>window.APP_LANG = "{{ lang }}";</script>
     <script defer src="/assets/js/components/media-card.js?v=20261202-2"></script>
-    <script defer src="/assets/js/browse.js?v=20261202-2"></script>
+    <script defer src="/assets/js/browse.js?v=20261202-3"></script>
 </body>
 </html>

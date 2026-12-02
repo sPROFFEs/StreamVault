@@ -11,6 +11,7 @@
     let input = null;
     let resultsEl = null;
     let timer = null;
+    let activeSearch = null;
     let focusedIndex = -1;
     let lastResults = [];
 
@@ -65,21 +66,35 @@
         input.value = "";
         focusedIndex = -1;
         renderHistory();
-        window.SVShell.open(modal, {initialFocus: input, trigger: document.activeElement});
+        window.SVShell.open(modal, {initialFocus: input, trigger: document.activeElement, onClose: cancelSearch});
     }
     function close() {
         if (!modal) return;
-        clearTimeout(timer);
+        cancelSearch();
         window.SVShell.close(modal);
     }
 
-    function onInput() {
+    function cancelSearch() {
         clearTimeout(timer);
+        activeSearch?.abort();
+        activeSearch = null;
+        lastResults = [];
+        focusedIndex = -1;
+    }
+
+    function showSearching() {
+        const label = document.documentElement.lang === "es" ? "Buscando…" : "Searching…";
+        resultsEl.innerHTML = `<div class="search-hint" role="status">${label}</div>`;
+    }
+
+    function onInput() {
+        cancelSearch();
         const q = input.value.trim();
         if (!q) {
             renderHistory();
             return;
         }
+        showSearching();
         timer = setTimeout(() => doSearch(q), DEBOUNCE_MS);
     }
 
@@ -112,24 +127,27 @@
     }
 
     async function doSearch(q) {
-        resultsEl.innerHTML = `<div class="search-hint">Searching…</div>`;
-        try {
-            const [movies, series] = await Promise.all([
-                fetch(`/api/tmdb/search/movie?q=${encodeURIComponent(q)}`, { credentials: "same-origin" })
-                    .then((r) => (r.ok ? r.json() : { results: [] }))
-                    .catch(() => ({ results: [] })),
-                fetch(`/api/tmdb/search/tv?q=${encodeURIComponent(q)}`, { credentials: "same-origin" })
-                    .then((r) => (r.ok ? r.json() : { results: [] }))
-                    .catch(() => ({ results: [] })),
-            ]);
-            const m = normalizeResults(movies).map((x) => ({ ...x, media_type: "movie" }));
-            const t = normalizeResults(series).map((x) => ({ ...x, media_type: "tv" }));
-            const merged = interleave(m, t).slice(0, 24);
-            lastResults = merged;
-            renderResults(merged);
-        } catch (e) {
-            resultsEl.innerHTML = `<div class="search-empty">Search failed.</div>`;
+        cancelSearch();
+        showSearching();
+        const search = activeSearch = new AbortController();
+        const spanish = document.documentElement.lang === "es";
+        const [movies, series] = await Promise.allSettled(["movie", "tv"].map(async type => {
+            const response = await fetch(`/api/tmdb/search/${type}?q=${encodeURIComponent(q)}`, {
+                credentials: "same-origin", signal: search.signal,
+            });
+            if (!response.ok) throw new Error(`Search failed: ${response.status}`);
+            return normalizeResults(await response.json()).map(item => ({...item, media_type: type}));
+        }));
+        if (activeSearch !== search) return;
+        activeSearch = null;
+        lastResults = interleave(movies.value || [], series.value || []).slice(0, 24);
+        if (!lastResults.length && (movies.status === "rejected" || series.status === "rejected")) {
+            resultsEl.innerHTML = `<div class="search-empty" role="status">${spanish ? "No se pudo completar la búsqueda." : "Could not complete the search."}
+                <button type="button" class="button button--ghost">${spanish ? "Reintentar" : "Retry"}</button></div>`;
+            resultsEl.querySelector("button").onclick = () => { input.focus(); void doSearch(q); };
+            return;
         }
+        renderResults(lastResults);
     }
 
     function normalizeResults(payload) {

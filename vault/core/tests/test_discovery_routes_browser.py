@@ -131,14 +131,21 @@ def test_next_episode_crosses_seasons_and_preserves_url(discovery_page):
       document.querySelector('#player-container').replaceChildren(clip);
       clip.tabIndex = 0;
       clip.focus();
+      clip.parentElement.requestFullscreen = null;
+      enterPseudoFullscreen();
       attachProgressTracking(clip, 120);
       clip.dispatchEvent(new Event('ended'));
     }''')
     next_episode = page.locator('#player-container [data-next-episode]')
     expect(next_episode).to_be_focused()
+    expect(page.locator('#pseudo-fs-exit')).to_be_visible()
     next_episode.press('Enter')
     expect(page.locator('#episode-select option:checked')).to_contain_text('New season')
     expect(page.locator('#player-container iframe')).to_have_attribute('src', '/embed')
+    expect(page.locator('#player-container.player-box--pseudo-fs #pseudo-fs-exit')).to_be_visible()
+    assert page.evaluate("document.getElementById('player-container').contains(document.activeElement)")
+    page.locator('#pseudo-fs-exit').click()
+    expect(page.locator('.player-box--pseudo-fs')).to_have_count(0)
     assert parse_qs(urlsplit(page.url).query) == {'type': ['tv'], 's': ['2'], 'e': ['1']}
     expect(page.locator('#next-episode-button')).to_be_hidden()
     page.reload()
@@ -491,39 +498,72 @@ def test_search_empty_error_and_expired_response(discovery_page):
     assert not any(path == '/api/library/favorites' for path, _ in ui.calls)
 
 
-def test_downloaded_filter_reuses_library_and_metadata(discovery_page):
-    ui = discovery_page
-    ui.payloads['/api/downloads/library'] = {'movies': [{'title': 'Example', 'year': 2024, 'relative_path': 'Example.mp4'}], 'series': []}
-    ui.payloads['/api/tmdb/search/movie'] = [ui.movie]
-    page = ui.page
+def test_global_search_discards_expired_results(discovery_page):
+    page = discovery_page.page
+    page.add_init_script("""
+        const fetchNow = window.fetch.bind(window);
+        window.fetch = async (url, options) => {
+            if (!String(url).startsWith('/api/tmdb/search')) return fetchNow(url, options);
+            if (String(url).includes('Previous')) await new Promise(resolve => {
+                (window.oldSearch ||= []).push(resolve);
+            });
+            const previous = String(url).includes('Previous');
+            const movie = String(url).includes('/movie?');
+            return new Response(JSON.stringify(movie ? [{id: previous ? 9 : 7,
+                title: previous ? 'Previous' : 'Current'}] : []), {status: 200});
+        };
+    """)
+    page.goto('https://streamvault.test/portal')
+    page.locator('#search-trigger:visible, #mobile-search-trigger:visible').first.click()
+    search = page.locator('#sv-search-modal input')
+    results = page.locator('#sv-search-results')
+    search.fill('Previous')
+    page.wait_for_function('window.oldSearch?.length === 2')
+    search.fill('Current')
+    expect(results).to_contain_text('Current')
+    page.evaluate('window.oldSearch.forEach(resolve => resolve())')
+    expect(results).to_contain_text('Current')
+    search.press('Enter')
+    expect(page).to_have_url('https://streamvault.test/media/7?type=movie')
+
+
+def test_downloaded_filter_hydrates_cards_without_waiting_for_metadata(discovery_page):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/downloads/library'] = {'movies': [
+        {'title': 'Example', 'tmdb_id': 7, 'relative_path': 'Example.mp4'},
+        {'title': 'Unmatched', 'relative_path': 'Unmatched.mp4'}], 'series': []}
+    pending = []
+    page.route('**/api/tmdb/movie/7?*', lambda route: pending.append(route))
+    page.route('**/api/tmdb/search/movie?*', lambda route: route.fulfill(json=[ui.movie]))
     page.goto('https://streamvault.test/browse?view=downloads')
-    expect(page.locator('#browse-grid')).to_contain_text('Example')
-    page.locator('#browse-search').fill('Example')
-    expect(page.locator('#results-count')).to_have_text('1 results')
-    page.locator('#sort-filter').select_option('primary_release_date.desc')
-    expect(page.locator('#browse-grid')).to_contain_text('Example')
-    assert sum(path == '/api/downloads/library' for path, _ in ui.calls) == 1
-    assert sum(path == '/api/tmdb/search/movie' for path, _ in ui.calls) == 1
+    card = page.locator('#browse-grid .poster-card').filter(has_text='Example')
+    expect(card).to_have_attribute('href', '/media/7?type=movie')
+    card.focus()
+    page.wait_for_function("document.activeElement?.dataset.id === '7'")
+    assert len(pending) == 1
+    pending[0].fulfill(json={**ui.movie, 'vote_average': 8.5})
+    expect(card).to_contain_text('8.5')
+    expect(card).to_be_focused()
+    expect(page.locator('#browse-grid .poster-card').filter(has_text='Unmatched')).to_have_attribute('href', '/downloads')
 
 
 def test_downloaded_filter_includes_federated_movies_and_series_on_later_pages(discovery_page):
-    ui = discovery_page
-    page = ui.page
+    ui, page = discovery_page, discovery_page.page
     calls = []
     local_movie = {'title': 'Local movie', 'tmdb_id': 7, 'relative_path': 'Local.mp4'}
-    local_episode = {'title': 'Local show', 'tmdb_id': 8, 'relative_path': 'Local.S01E01.mkv'}
+    local_episode = {'title': 'Same show', 'tmdb_id': 8, 'relative_path': 'Local.S01E01.mkv'}
     remote_movie = {'title': 'Remote movie', 'tmdb_id': 9, 'origin': 'federation',
                     'relative_path': 'federation:1:movie'}
-    remote_episodes = [{'title': 'Remote show', 'tmdb_id': 10, 'origin': 'federation',
-                        'relative_path': f'federation:1:episode{episode}',
-                        'season_number': 1, 'episode_number': episode} for episode in (1, 2)]
+    remote_episodes = [{'title': 'Same show', 'tmdb_id': 10, 'origin': 'federation',
+                        'relative_path': f'federation:1:episode{copy}',
+                        'season_number': 1, 'episode_number': episode} for copy, episode in enumerate((1, 2, 2))]
 
     def library(route):
         params = parse_qs(urlsplit(route.request.url).query)
-        number = int(params.get('page', ['1'])[0])
         calls.append(params)
-        if params.get('origin') != ['all']:
-            return route.fulfill(json={'movies': [local_movie], 'series': [local_episode], 'pages': 1})
+        number = int(params.get('page', ['1'])[0])
+        if params.get('q') == ['Same']:
+            return route.fulfill(json={'movies': [], 'series': remote_episodes, 'pages': 1})
         route.fulfill(json={'page': number, 'pages': 2,
                             'movies': [local_movie] if number == 1 else [remote_movie],
                             'series': [local_episode] if number == 1 else remote_episodes})
@@ -531,34 +571,35 @@ def test_downloaded_filter_includes_federated_movies_and_series_on_later_pages(d
     page.route('**/api/downloads/library*', library)
     page.goto('https://streamvault.test/browse?view=downloads')
     cards = page.locator('#browse-grid .poster-card')
+    more = page.locator('#load-more-button')
+    expect(cards).to_have_count(1)
+    expect(cards).to_have_attribute('href', '/media/7?type=movie')
+    assert [params['page'] for params in calls] == [['1']]
+    more.click()
     expect(cards).to_have_count(2)
-    expect(cards.filter(has_text='Local movie')).to_have_attribute('href', '/media/7?type=movie')
     expect(cards.filter(has_text='Remote movie')).to_have_attribute('href', '/media/9?type=movie')
     page.locator('#type-filter').select_option('tv')
+    expect(cards).to_have_count(1)
+    expect(cards).to_have_attribute('href', '/media/8?type=tv')
+    more.click()
     expect(cards).to_have_count(2)
-    expect(cards.filter(has_text='Local show')).to_have_attribute('href', '/media/8?type=tv')
-    remote_show = cards.filter(has_text='Remote show')
-    expect(remote_show).to_have_attribute('href', '/media/10?type=tv')
-    expect(remote_show).to_contain_text('2 episodes')
-    page.locator('#browse-search').fill('Remote')
+    expect(page.locator('#browse-grid a[href="/media/10?type=tv"]')).to_contain_text('2 episodes')
+    page.locator('#browse-search').fill('Same')
     expect(cards).to_have_count(1)
-    expect(cards).to_contain_text('Remote show')
-    page.locator('#sort-filter').select_option('vote_average.desc')
+    assert calls[-1]['q'] == ['Same']
+    page.locator('#sort-filter').select_option('title')
     expect(cards).to_have_count(1)
-    assert [params['page'] for params in calls] == [['1'], ['2']]
+    assert calls[-1]['sort'] == ['title']
     assert all(params['origin'] == ['all'] for params in calls)
+    assert [params['media_type'][0] for params in calls] == ['movie', 'movie', 'series', 'series', 'series', 'series']
 
-    # Reload must not retain media from a node that has gone offline.
     page.unroute('**/api/downloads/library*', library)
     ui.payloads['/api/downloads/library'] = {'movies': [local_movie], 'series': [local_episode]}
-    page.locator('#browse-search').fill('')
-    expect(cards).to_have_count(2)
     page.locator('#refresh-button').click()
-    expect(cards).to_have_count(1)
-    expect(cards).to_contain_text('Local show')
+    expect(cards).to_have_attribute('href', '/media/8?type=tv')
 
 
-def test_downloaded_filter_retries_failed_library_pages_without_caching_partial_results(discovery_page):
+def test_downloaded_filter_retries_failed_pages_without_discarding_existing_cards(discovery_page):
     page = discovery_page.page
     calls = []
     second_page_available = False
@@ -575,13 +616,16 @@ def test_downloaded_filter_retries_failed_library_pages_without_caching_partial_
 
     page.route('**/api/downloads/library*', library)
     page.goto('https://streamvault.test/browse?view=downloads')
+    cards = page.locator('#browse-grid .poster-card')
+    expect(cards).to_have_count(1)
+    page.locator('#load-more-button').click()
     expect(page.locator('#browse-error')).to_be_visible()
-    expect(page.locator('#browse-grid .poster-card')).to_have_count(0)
+    expect(cards).to_have_count(1)
     second_page_available = True
     page.locator('#retry-catalog').click()
-    expect(page.locator('#browse-grid .poster-card')).to_have_count(2)
+    expect(cards).to_have_count(2)
     expect(page.locator('#browse-error')).not_to_be_visible()
-    assert calls == [1, 2, 1, 2]
+    assert calls == [1, 2, 2]
 
 
 def test_favorite_failure_and_removal_keep_returned_list_consistent(discovery_page):

@@ -407,6 +407,7 @@ def library_items():
             episode = f" S{item.season_number:02}E{item.episode_number:02}" if item.media_type == "tv" else ""
             items.append({"relative_path": f"federation:{item.peer_id}:{item.remote_id}",
                 "name": item.title + episode, "title": item.title, "tmdb_id": item.tmdb_id,
+                "year": item.year,
                 "media_type": "series" if item.media_type == "tv" else "movie",
                 "season_number": item.season_number, "episode_number": item.episode_number,
                 "size_bytes": item.size_bytes, "modified_at": item.peer.last_synced_at or 0,

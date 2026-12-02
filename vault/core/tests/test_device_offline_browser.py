@@ -268,6 +268,10 @@ def test_offline_library_search_groups_series_and_preserves_existing_downloads(o
         await new Promise(resolve => setTimeout(resolve, 10));
         await SVOffline.updatePlayback(episodes.find(item => item.episode_number === 1).id, {progress_seconds: 15});
     }''')
+    episode_recency = '''async () => Object.fromEntries((await SVOffline.list())
+        .filter(item => item.title === 'Example series')
+        .map(item => [item.episode_number, item.last_played_at]))'''
+    original_recency = page.evaluate(episode_recency)
     context.set_offline(True)
     page.goto(origin + '/assets/offline.html')
     expect(page.locator('#offline-list .offline-item')).to_have_count(2)
@@ -282,6 +286,10 @@ def test_offline_library_search_groups_series_and_preserves_existing_downloads(o
     assert not page.locator('#offline-video').get_attribute('src')
     page.locator('#offline-close').click()
     expect(page.get_by_role('searchbox')).to_have_value('Example')
+    assert page.evaluate(episode_recency) == original_recency
+    page.reload()
+    page.get_by_role('button', name='Details · Example series').click()
+    expect(page.locator('#offline-episode-select')).to_have_value('1')
 
 
 def test_individual_episode_can_be_removed_without_deleting_the_series(offline_page):

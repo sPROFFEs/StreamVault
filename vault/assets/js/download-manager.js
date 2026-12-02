@@ -561,16 +561,16 @@ function renderLibrary({ files, movies = [], series = [], used_bytes, quota_byte
     if (el.libraryEmptyDescription) el.libraryEmptyDescription.textContent = filtered ? T.noResultsHint : T.emptyLibraryHint;
 
     if (!files.length) {
-        el.libraryList.innerHTML = "";
+        updateLibraryRows("");
         el.libraryEmpty.hidden = false;
         return;
     }
     el.libraryEmpty.hidden = true;
     el.libraryList.hidden = false;
-    el.libraryList.innerHTML = [
+    updateLibraryRows([
         movies.length ? buildLibrarySection(LANG === "es" ? "Películas" : "Movies", movies) : "",
         series.length ? buildSeriesSection("Series", series) : "",
-    ].join("");
+    ].join(""));
     // Delegate clicks within the library container
     el.libraryList.onclick = (e) => {
         // Expand/collapse a series show.
@@ -581,12 +581,12 @@ function renderLibrary({ files, movies = [], series = [], used_bytes, quota_byte
             const open = body && !body.hidden;
             showToggle.setAttribute("aria-expanded", String(!!open));
             showToggle.classList.toggle("series-group__header--open", !!open);
-            const title = showToggle.closest("[data-show]").dataset.show;
-            if (open) state.openShows.add(title);
-            else state.openShows.delete(title);
+            const key = showToggle.closest("[data-show]").dataset.show;
+            if (open) state.openShows.add(key);
+            else state.openShows.delete(key);
             if (state.job) {
-                if (open) state.closedJobShows.delete(title);
-                else state.closedJobShows.add(title);
+                if (open) state.closedJobShows.delete(key);
+                else state.closedJobShows.add(key);
             }
             return;
         }
@@ -628,6 +628,25 @@ function renderLibrary({ files, movies = [], series = [], used_bytes, quota_byte
     };
 }
 
+function updateLibraryRows(markup) {
+    if (markup === state.libraryMarkup) return;
+    state.libraryMarkup = markup;
+    const active = document.activeElement;
+    const inLibrary = active && el.libraryList.contains(active);
+    const row = inLibrary && active.closest("[data-file-card], [data-show]");
+    const file = row?.dataset?.fileCard;
+    const show = row?.dataset?.show;
+    const action = ["data-play", "data-device-download", "data-preview", "data-delete", "data-toggle-show"]
+        .find(attribute => inLibrary && active.hasAttribute(attribute));
+    el.libraryList.innerHTML = markup;
+    if (!inLibrary) return;
+    const replacement = Array.from(el.libraryList.querySelectorAll("[data-file-card], [data-show]")).find(item =>
+        file !== undefined ? item.dataset.fileCard === file : show !== undefined && item.dataset.show === show);
+    const target = (action && replacement?.querySelector(`[${action}]:not(:disabled)`)) ||
+        replacement?.querySelector("button:not(:disabled)") || el.librarySearch;
+    target?.focus({preventScroll: true});
+}
+
 function buildLibrarySection(title, files) {
     return `
         <section class="local-library__section">
@@ -655,11 +674,12 @@ function buildSeriesSection(title, files) {
         </section>`;
     }
 
-    // Group by normalized title, then by season.
+    // Keep distinct shows with the same title separate.
     const shows = new Map();
     for (const file of files) {
-        const key = file.title || file.name;
-        if (!shows.has(key)) shows.set(key, { title: key, seasons: {} });
+        const title = file.title || file.name;
+        const key = file.series_key || (file.tmdb_id ? `tmdb:${file.tmdb_id}` : `${file.year || ""}:${title}`);
+        if (!shows.has(key)) shows.set(key, { key, title, seasons: {} });
         const show = shows.get(key);
         const sn = file.season_number ?? 1;
         if (!show.seasons[sn]) show.seasons[sn] = [];
@@ -677,7 +697,7 @@ function buildSeriesSection(title, files) {
 
     let totalEpisodes = 0;
     const cards = showList.map(show => {
-        const open = state.openShows.has(show.title) || (Boolean(state.job) && !state.closedJobShows.has(show.title));
+        const open = state.openShows.has(show.key) || (Boolean(state.job) && !state.closedJobShows.has(show.key));
         const seasonNums = Object.keys(show.seasons).map(Number).sort((a, b) => a - b);
         const epCount = seasonNums.reduce((sum, sn) => sum + episodeCount(show.seasons[sn]), 0);
         totalEpisodes += epCount;
@@ -697,7 +717,7 @@ function buildSeriesSection(title, files) {
         }).join("");
 
         return `
-        <div class="series-group" data-show="${escHtml(show.title)}">
+        <div class="series-group" data-show="${escHtml(show.key)}">
             <button class="series-group__header${open ? " series-group__header--open" : ""}" type="button" data-toggle-show aria-expanded="${open}">
                 <svg class="series-group__chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18l6-6-6-6"/></svg>
                 <span class="series-group__title">${escHtml(show.title)}</span>

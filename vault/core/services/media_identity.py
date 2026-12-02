@@ -10,6 +10,13 @@ def normalized_title(value):
     return "".join(char for char in decomposed if char.isalnum())
 
 
+def library_series_key(item):
+    if item.get("tmdb_id"):
+        return f"tmdb:{item['tmdb_id']}"
+    title = item.get("title") or item.get("name") or item["relative_path"]
+    return f"title:{item.get('year') or ''}:{normalized_title(title) or title.casefold()}"
+
+
 def release_year(value):
     match = re.match(r"^([12][0-9]{3})(?:-|$)", value or "")
     if match:

@@ -14,7 +14,7 @@ from stat import S_ISREG
 import time
 
 from config import settings
-from services.media_identity import normalized_title
+from services.media_identity import library_series_key, normalized_title
 
 logger = logging.getLogger(__name__)
 RECONCILE_SECONDS = 60
@@ -45,6 +45,15 @@ class LibraryIndex:
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
+            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                # Upgrade persisted group keys without rescanning media or losing overrides.
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                    entries = db.execute("SELECT path,data FROM entries WHERE kind='series'").fetchall()
+                    db.executemany("UPDATE entries SET group_key=? WHERE path=?", (
+                        ("series:" + library_series_key(json.loads(data)), path) for path, data in entries
+                    ))
+                    db.execute("PRAGMA user_version=1")
 
     @contextmanager
     def connect(self):
@@ -110,7 +119,7 @@ class LibraryIndex:
     def _upsert(self, db, relative, stat, status, override):
         item, state = self._entry(relative, stat, status, override)
         name, title, kind = item["name"], item["title"], item["media_type"]
-        group = ("series:" + title.casefold()) if kind == "series" else ("movie:" + relative)
+        group = ("series:" + library_series_key(item)) if kind == "series" else ("movie:" + relative)
         db.execute("""
             INSERT INTO entries(path, size, mtime, ctime, title_key, original_key, localized_key,
                                 search_name, sort_title, group_key, kind, status, tmdb_id, data)

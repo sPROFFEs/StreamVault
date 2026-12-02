@@ -329,7 +329,7 @@ async function changeEpisode(seasonChanged, playNext = false, preferredEpisode =
     state.progressController?.abort();
     state.subtitleController?.abort();
     closeDownloadPicker();
-    destroyPlayer();
+    destroyPlayer({keepFullscreen: playNext});
     resetPlayerPlaceholder();
     state._playPending = false;
     renderSourceChoices([], T.searchingSources);
@@ -371,7 +371,7 @@ async function advanceEpisode() {
     if (seasonChanged) el.seasonSelect.value = target.season;
     else el.episodeSelect.value = target.episode;
     await changeEpisode(seasonChanged, true);
-    el.playBtn.focus({preventScroll: true});
+    if (!_pseudoFsActive) el.playBtn.focus({preventScroll: true});
 }
 
 function showNextEpisode(video) {
@@ -698,7 +698,6 @@ async function playCurrentItem() {
         await autoLoadStreams();
         if (!state.streams.length) return;
     }
-    destroyPlayer();
     const src = state.streams[Number(el.sourceSelect.value || 0)];
     if (src) loadSource(src);
 }
@@ -710,7 +709,6 @@ function onSourceChange() {
     if (src) {
         state.failedSources.clear();
         saveSourcePreference(src);
-        destroyPlayer();
         loadSource(src);
     }
 }
@@ -774,7 +772,7 @@ function loadPlaybackLibrary(name, url) {
 }
 
 async function loadSource(source) {
-    destroyPlayer();
+    destroyPlayer({keepFullscreen: true});
     if (el.audioWrapper) el.audioWrapper.style.display = "none";
 
     const attempt = state.sourceAttempt;
@@ -783,14 +781,14 @@ async function loadSource(source) {
     const nativeHls = nativeSupport === "probably";
     const library = source.type === "torrent" ? "WebTorrent" : hlsSource && !nativeHls ? "Hls" : null;
     if (library && !window[library]) {
-        el.playerContainer.innerHTML = `<div class="player-placeholder" role="status">${T.loading}</div>`;
+        setPlayerContent(`<div class="player-placeholder" role="status">${T.loading}</div>`);
         try {
             await loadPlaybackLibrary(library, window.PLAYBACK_LIBRARY_URLS?.[library]);
         } catch (_) {
             if (attempt !== state.sourceAttempt) return;
             // Preserve native playback in wrappers when a CDN is unavailable.
             if (!nativeSupport) {
-                el.playerContainer.innerHTML = `<div class="player-placeholder" role="alert">${T.sourceLoadError}</div>`;
+                setPlayerContent(`<div class="player-placeholder" role="alert">${T.sourceLoadError}</div>`);
                 tryNextSource("decoder-error");
                 return;
             }
@@ -806,25 +804,23 @@ async function loadSource(source) {
 
     if (source.type === "external") {
         // X-Frame-Options blocks iframe — open in new tab
-        el.playerContainer.innerHTML =
-            `<div class="player-placeholder" style="cursor:pointer"
+        setPlayerContent(`<div class="player-placeholder" style="cursor:pointer"
                   onclick="window.open('${url}','_blank')">
                 <div style="text-align:center">
                     <div style="font-size:2.5rem;margin-bottom:.5rem">🔗</div>
                     <div>${LANG === "es" ? "Clic para abrir en nueva pestaña" : "Click to open in new tab"}</div>
                     <div class="muted" style="font-size:.75rem;margin-top:.3rem">${escH(source.source)}</div>
                 </div>
-            </div>`;
+            </div>`);
         return;
     }
 
     if (source.type === "embed") {
         el.playerContainer.tabIndex = 0;
-        el.playerContainer.innerHTML =
-            `<div class="player-stage">
+        setPlayerContent(`<div class="player-stage">
                 <iframe src="${url}" allow="autoplay; fullscreen *; picture-in-picture" allowfullscreen></iframe>
                 <div id="subtitle-overlay" class="subtitle-overlay" aria-live="polite"></div>
-            </div>`;
+            </div>`);
         const iframe = el.playerContainer.querySelector("iframe");
         const attempt = ++state.sourceAttempt;
         state.iframeTimer = setTimeout(() => {
@@ -841,7 +837,7 @@ async function loadSource(source) {
         return;
     }
 
-    el.playerContainer.innerHTML = '<video id="media-video" playsinline webkit-playsinline></video>';
+    setPlayerContent('<video id="media-video" playsinline webkit-playsinline></video>');
     const video = document.getElementById("media-video");
     interceptVideoFullscreen(video);
     attachProgressTracking(video);
@@ -896,7 +892,7 @@ async function loadSource(source) {
 async function loadFederatedSource(source) {
     const attempt = ++state.sourceAttempt;
     const controller = state.federationPlaybackController = new AbortController();
-    el.playerContainer.innerHTML = `<div class="player-placeholder" role="status">${T.loading}</div>`;
+    setPlayerContent(`<div class="player-placeholder" role="status">${T.loading}</div>`);
     try {
         const response = await fetch(source.metadata_url, {signal: controller.signal});
         const metadata = await response.json();
@@ -914,7 +910,7 @@ async function loadFederatedSource(source) {
 
 async function loadLocalSource(source, selectedStreamIndex) {
     state.activeLocalSource = source;
-    el.playerContainer.innerHTML = '<video id="media-video" playsinline webkit-playsinline></video>';
+    setPlayerContent('<video id="media-video" playsinline webkit-playsinline></video>');
     const video = document.getElementById("media-video");
     interceptVideoFullscreen(video);
 
@@ -1044,7 +1040,6 @@ function tryNextSource() {
         updateDeviceDownloadButton();
         const source = state.streams[next];
         el.detailStatus.textContent = T.sourceFallback(source.source || "source");
-        destroyPlayer();
         loadSource(source);
         return;
     }
@@ -1056,12 +1051,11 @@ function tryNextSource() {
 /* ------------------------------------------------------------------ */
 function loadTorrentSource(source) {
     if (typeof window.WebTorrent === "undefined") {
-        el.playerContainer.innerHTML =
-            `<div class="player-placeholder">${T.noBrowserTorrent}</div>`;
+        setPlayerContent(`<div class="player-placeholder">${T.noBrowserTorrent}</div>`);
         return;
     }
 
-    el.playerContainer.innerHTML = '<video id="media-video" playsinline webkit-playsinline></video>';
+    setPlayerContent('<video id="media-video" playsinline webkit-playsinline></video>');
     const video = document.getElementById("media-video");
     interceptVideoFullscreen(video);
 
@@ -1274,7 +1268,7 @@ function exitPseudoFullscreen() {
     const restore = exitButton && document.activeElement === exitButton;
     exitButton?.remove();
     if (restore) {
-        const target = _fsReturnFocus?.isConnected ? _fsReturnFocus : container.querySelector("#sv-play");
+        const target = _fsReturnFocus?.isConnected ? _fsReturnFocus : container.querySelector("#sv-play") || el.playBtn;
         target?.focus({preventScroll: true});
     }
     _fsReturnFocus = null;
@@ -2115,7 +2109,7 @@ function connectNotificationSse() {
 /* ------------------------------------------------------------------ */
 /* Cleanup                                                             */
 /* ------------------------------------------------------------------ */
-function destroyPlayer() {
+function destroyPlayer({keepFullscreen = false} = {}) {
     state.federationPlaybackController?.abort();
     state.progressRecorder?.close();
     state.progressRecorder = null;
@@ -2124,7 +2118,7 @@ function destroyPlayer() {
         localVideo._svCleanup?.();
         window.SVLocalPlayback.close(localVideo);
     }
-    exitPseudoFullscreen();
+    if (!keepFullscreen) exitPseudoFullscreen();
     state.sourceAttempt += 1;
     clearTimeout(state.torrentPeerTimer);
     clearInterval(state.torrentStatsTimer);
@@ -2186,9 +2180,23 @@ function escH(v) {
         .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
+function setPlayerContent(html) {
+    const container = el.playerContainer;
+    const exit = container.querySelector("#pseudo-fs-exit");
+    if (!exit) {
+        container.innerHTML = html;
+        return;
+    }
+    const restoreFocus = document.activeElement !== exit && container.contains(document.activeElement);
+    // Keep the fullscreen container and its exit control mounted during a source change.
+    for (const child of [...container.childNodes]) if (child !== exit) child.remove();
+    exit.insertAdjacentHTML("beforebegin", html);
+    if (restoreFocus) exit.focus({preventScroll: true});
+}
+
 function resetPlayerPlaceholder() {
-    el.playerContainer.innerHTML = `<div class="player-placeholder"><button type="button" class="button button--primary">${T.play}</button></div>`;
-    el.playerContainer.querySelector("button").addEventListener("click", playCurrentItem);
+    setPlayerContent(`<div class="player-placeholder"><button type="button" class="button button--primary">${T.play}</button></div>`);
+    el.playerContainer.querySelector(".player-placeholder button").addEventListener("click", playCurrentItem);
 }
 
 window.SVToggleFs = togglePseudoFullscreen;
