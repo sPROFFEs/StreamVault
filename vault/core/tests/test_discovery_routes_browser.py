@@ -88,6 +88,84 @@ def test_home_requests_preferences_once(discovery_page):
     assert sum(path == '/api/preferences' for path, _ in ui.calls) == 1
 
 
+def test_home_shows_continue_while_trending_is_pending(discovery_page):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/library/history'] = {'items': [{**ui.movie, 'tmdb_id': 7, 'progress_seconds': 600, 'duration_seconds': 3000}]}
+    page.add_init_script('''
+      const realFetch = window.fetch.bind(window);
+      window.fetch = (url, options) => String(url).startsWith('/api/tmdb/trending/')
+        ? new Promise(() => {}) : realFetch(url, options);
+    ''')
+    page.goto('https://streamvault.test/portal')
+    expect(page.locator('#continue-row a')).to_contain_text('Example')
+    expect(page.locator('.home-skeleton')).to_be_visible()
+
+
+def test_favorite_card_actions_are_keyboard_accessible(discovery_page):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/library/favorites'] = {'items': [{**ui.movie, 'tmdb_id': 7}]}
+    page.goto('https://streamvault.test/browse?view=favorites')
+    more = page.get_by_role('button', name='More options · Example')
+    more.focus()
+    page.keyboard.press('Enter')
+    dialog = page.get_by_role('dialog', name='Example')
+    expect(dialog).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(dialog).to_be_hidden()
+    expect(more).to_be_focused()
+    more.press('Enter')
+    dialog.get_by_role('button', name='Remove from my list').click()
+    expect(page.locator('#browse-empty')).to_be_visible()
+    assert any(path == '/api/library/favorites/movie/7' for path, _ in ui.calls)
+
+
+def test_next_episode_crosses_seasons_and_preserves_url(discovery_page):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/tmdb/tv/7'] = {**ui.movie, 'seasons': [{'season_number': 1}, {'season_number': 2}]}
+    ui.payloads['/api/tmdb/tv/7/season/2'] = {'episodes': [{'episode_number': 1, 'name': 'New season'}]}
+    ui.payloads['/api/stream/resolve/7'] = [{'type': 'embed', 'source': 'Server', 'url': '/embed'}]
+    page.goto('https://streamvault.test/media/7?type=tv')
+    expect(page.locator('#episode-select option:checked')).to_contain_text('Pilot')
+    page.evaluate('''() => {
+      const clip = document.createElement('video');
+      document.querySelector('#player-container').replaceChildren(clip);
+      clip.tabIndex = 0;
+      clip.focus();
+      attachProgressTracking(clip, 120);
+      clip.dispatchEvent(new Event('ended'));
+    }''')
+    next_episode = page.locator('#player-container [data-next-episode]')
+    expect(next_episode).to_be_focused()
+    next_episode.press('Enter')
+    expect(page.locator('#episode-select option:checked')).to_contain_text('New season')
+    expect(page.locator('#player-container iframe')).to_have_attribute('src', '/embed')
+    assert parse_qs(urlsplit(page.url).query) == {'type': ['tv'], 's': ['2'], 'e': ['1']}
+    expect(page.locator('#next-episode-button')).to_be_hidden()
+    page.reload()
+    expect(page.locator('#episode-select option:checked')).to_contain_text('New season')
+
+
+@pytest.mark.parametrize('season, label', [(2, 'S2 · E5'), (0, 'Special · E5')])
+def test_continue_watching_opens_the_saved_episode_and_position(discovery_page, season, label):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/library/history'] = {'items': [{
+        'tmdb_id': 7, 'media_type': 'tv', 'title': 'Example', 'season_number': season,
+        'episode_number': 5, 'progress_seconds': 1020, 'duration_seconds': 2400,
+    }]}
+    ui.payloads['/api/tmdb/tv/7'] = {**ui.movie, 'seasons': [{'season_number': 1}, {'season_number': season}]}
+    ui.payloads[f'/api/tmdb/tv/7/season/{season}'] = {'episodes': [{'episode_number': 5, 'name': 'Saved episode'}]}
+    ui.payloads['/api/library/history/progress/tv/7'] = {'item': {'progress_seconds': 1020, 'duration_seconds': 2400}}
+    page.goto('https://streamvault.test/portal')
+    card = page.locator('#continue-row a')
+    expect(card).to_have_attribute('href', f'/media/7?type=tv&s={season}&e=5')
+    expect(card).to_contain_text(label)
+    card.click()
+    expect(page.locator('#episode-select')).to_have_value('5')
+    expect(page.locator('#play-button')).to_contain_text('Continue · 17:00')
+    assert any(path.endswith('/progress/tv/7') and parse_qs(query) == {'season_number': [str(season)], 'episode_number': ['5']}
+               for path, query in ui.calls)
+
+
 def test_detail_defers_decoder_and_reuses_preferences(discovery_page):
     ui = discovery_page
     page = ui.page
@@ -250,8 +328,8 @@ def test_long_playback_labels_stay_inside_their_fields(discovery_page):
     ui.payloads['/api/stream/resolve/7'] = [{'source': source_name, 'type': 'direct', 'url': '/fixture.mp4'}]
     page.goto('https://streamvault.test/media/7?type=tv')
     expect(page.locator('#episode-select')).to_contain_text(episode_name)
-    expect(page.locator('#source-select')).to_contain_text(source_name)
-    for selector in ['#season-select', '#episode-select', '#source-select']:
+    expect(page.locator('#source-list button')).to_contain_text(source_name)
+    for selector in ['#season-select', '#episode-select']:
         assert page.locator(selector).evaluate('''select => {
             const box = select.getBoundingClientRect();
             const field = select.closest('.field').getBoundingClientRect();
@@ -259,7 +337,55 @@ def test_long_playback_labels_stay_inside_their_fields(discovery_page):
             return box.width > 0 && box.left >= field.left - 1 && box.right <= field.right + 1
                 && box.left >= panel.left && box.right <= panel.right;
         }'''), f'{selector} overflows its field'
+    assert page.locator('#source-list button strong').evaluate('label => label.scrollWidth > label.clientWidth')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
+def test_playback_panel_shows_compact_scrollable_sources_and_subtitles(discovery_page):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/stream/resolve/7'] = [
+        {'source': f'Server {index}', 'type': 'embed', 'url': f'/embed/{index}', 'quality': '1080p'}
+        for index in range(1, 9)
+    ]
+    ui.payloads['/api/subtitles/search'] = {'items': [
+        {'language': 'English', 'provider': 'Example', 'server': f'Track {index}', 'type': 'srt', 'play_url': f'/subtitle/{index}.vtt'}
+        for index in range(1, 9)
+    ]}
+    page.route('**/subtitle/*.vtt', lambda route: route.fulfill(
+        content_type='text/vtt', body='WEBVTT\n\n00:00:00.000 --> 00:01:00.000\nCaption\n'))
+    page.goto('https://streamvault.test/media/7?type=tv')
+    expect(page.locator('#favorite-button')).to_have_text('Add to my list')
+    expect(page.locator('#download-button')).to_have_text('Download to server')
+    expect(page.locator('#device-download-button')).to_have_text('Save offline')
+    assert page.locator('#season-select').bounding_box()['y'] == page.locator('#episode-select').bounding_box()['y']
+
+    for selector in ['#source-list', '#subtitle-list']:
+        rows = page.locator(f'{selector} button')
+        expect(rows).to_have_count(8)
+        assert page.locator(selector).evaluate('''list => {
+            const rows = [...list.querySelectorAll('button')];
+            const bottom = list.getBoundingClientRect().bottom;
+            return rows.filter(row => row.getBoundingClientRect().bottom <= bottom).length >= 4
+                && list.scrollHeight > list.clientHeight && list.scrollWidth === list.clientWidth
+                && rows.every(row => row.offsetHeight >= 44);
+        }''')
+
+    first = page.locator('#source-list button').nth(0)
+    second = page.locator('#source-list button').nth(1)
+    expect(first).to_have_attribute('aria-pressed', 'true')
+    first.focus()
+    page.keyboard.press('ArrowDown')
+    expect(second).to_be_focused()
+    page.keyboard.press('Enter')
+    expect(second).to_have_attribute('aria-pressed', 'true')
+    expect(first).to_have_attribute('aria-pressed', 'false')
+    expect(page.locator('#player-container iframe')).to_have_attribute('src', '/embed/2')
+
+    subtitle = page.locator('#subtitle-list button').last
+    subtitle.click()
+    expect(subtitle).to_have_attribute('aria-pressed', 'true')
+    expect(page.locator('#subtitle-sync-controls [data-subtitle-later]')).to_be_visible()
+    assert page.locator('#toast-container .toast').count() == 0
 
 
 def test_local_library_combines_search_and_type_and_restores_modal_focus(discovery_page):

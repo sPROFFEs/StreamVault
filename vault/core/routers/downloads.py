@@ -520,6 +520,7 @@ async def list_downloaded_files(
     media_type: str = Query("all", pattern="^(all|movie|series)$"),
     sort: str = Query("recent", pattern="^(recent|title|size)$"),
     origin: str = Query("local", pattern=r"^(local|all|federated|peer:[1-9][0-9]*)$", max_length=32),
+    job: Optional[str] = Query(None, pattern=r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$"),
 ):
     """List downloaded movies and series, with server-side search and pagination (#3, #4)."""
     downloads_dir = settings.DOWNLOADS_ROOT
@@ -529,9 +530,9 @@ async def list_downloaded_files(
     # must remain together; otherwise its episodes disappear onto arbitrary
     # pages before the UI gets a chance to group them.
     nodes = None
-    if origin == "local":
+    if origin == "local" or job:
         def local_page():
-            return get_index(downloads_dir).page(q, media_type, sort, page, page_size)
+            return get_index(downloads_dir).page(q, media_type, sort, page, page_size, job_id=job)
         (paginated, safe_page, pages, total), used_bytes = await asyncio.gather(
             asyncio.to_thread(local_page), asyncio.to_thread(get_path_size_bytes, downloads_dir, max_age=60)
         )

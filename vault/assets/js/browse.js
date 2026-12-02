@@ -424,8 +424,18 @@ function appendCatalog(items) {
 }
 
 function renderCard(item) {
-    const card = window.SVMediaCard.render({ ...item, media_type: item.media_type || state.mediaType }, { contextMenu: false });
-    card.addEventListener("click", () => rememberCatalog(card));
+    const actions = state.view === 'favorites';
+    const mediaType = item.media_type || state.mediaType;
+    const id = item.tmdb_id || item.id;
+    const card = window.SVMediaCard.render({...item, media_type: mediaType}, {
+        contextMenu: false, actions,
+        onRemoved: actions ? () => {
+            state.favorites.delete(`${mediaType}:${id}`);
+            renderCatalog(getFavoriteItems());
+        } : undefined,
+    });
+    const link = card.matches('a') ? card : card.querySelector('a');
+    link.addEventListener('click', () => rememberCatalog(link));
     return card;
 }
 

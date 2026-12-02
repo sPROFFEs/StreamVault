@@ -231,7 +231,7 @@ def test_remote_menus_restore_focus_and_skip_unrelated_mutations(player_page):
     expect(button).to_be_focused()
     button.press("Enter")
     page.evaluate("document.querySelector('#subtitle-list').style.color = 'red'")
-    expect(page.locator("#sv-audio-menu button").first).to_be_focused()
+    expect(second).to_be_focused()
     page.keyboard.press("Escape")
     expect(button).to_be_focused()
     assert page.locator("video").count() == 1
@@ -504,6 +504,31 @@ def test_subtitle_timing_buttons_work_in_pause_without_seeking_or_losing_focus(p
     page.locator('#sv-sub-btn').click()
     menu.get_by_role('button', name='English captions', exact=True).click()
     expect(timing.locator('[data-subtitle-delay]')).to_have_text('0.00 s')
+
+
+def test_fullscreen_menu_keeps_source_quality_and_subtitle_timing_visible(player_page):
+    page = player_page
+    page.emulate_media(reduced_motion='reduce')
+    page.evaluate('''() => {
+      const option = document.querySelector('#source-select option');
+      option.dataset.name = 'Fixture source'; option.dataset.quality = '1080p';
+      const list = document.querySelector('#subtitle-list');
+      list.innerHTML = Array.from({length: 16}, (_, i) => `<button class="source-item"><strong>English ${i}</strong><span class="playback-choice__detail">Fixture provider</span><span class="playback-choice__tag">VTT</span></button>`).join('');
+      video._svSubtitleSync = {isActive: () => true, getDelay: () => 0, setDelay: () => {}};
+      document.querySelector('#player-container').classList.add('player-box--pseudo-fs');
+      document.querySelector('#source-select').dispatchEvent(new Event('change'));
+    }''')
+    page.locator('#sv-source-btn').click()
+    expect(page.locator('#sv-source-menu .sv-menu__tag')).to_have_text('1080p')
+    page.locator('#sv-sub-btn').click()
+    menu = page.locator('#sv-sub-menu')
+    expect(menu).to_have_css('animation-name', 'none')
+    tracks = menu.locator('.sv-menu__choices')
+    expect(tracks.locator('.sv-menu__tag')).to_have_count(16)
+    top = menu.locator('.subtitle-sync').bounding_box()['y']
+    tracks.evaluate('node => { node.scrollTop = node.scrollHeight; }')
+    assert tracks.evaluate('node => node.scrollTop > 0')
+    assert abs(menu.locator('.subtitle-sync').bounding_box()['y'] - top) < 1
 
 
 def test_embed_subtitle_timing_is_adjustable_from_the_sidebar(player_page):

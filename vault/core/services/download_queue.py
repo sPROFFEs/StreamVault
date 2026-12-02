@@ -194,6 +194,8 @@ def public_job(row):
     view["state"] = _PUBLIC_STATE.get(row["status"], row["status"])
     view["attempts"] = row["attempts"]
     view["can_resume"] = bool(row["payload"] and row["status"] in {"interrupted", "error", "cancelled"})
+    if row["status"] == "completed":
+        view["completed_at"] = row["changed"]
     return view
 
 

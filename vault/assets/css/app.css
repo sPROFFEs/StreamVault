@@ -3135,18 +3135,30 @@ kbd {
 .sv-volume-slider::-webkit-slider-thumb { -webkit-appearance: none; width: 10px; height: 10px; border-radius: 50%; background: #fff; }
 
 .sv-menu-wrapper { position: relative; }
-.sv-menu { position: absolute; bottom: 100%; right: 0; margin-bottom: 16px; background: rgba(20,20,20,0.96); border: 1px solid rgba(255,255,255,0.12); border-radius: 6px; padding: 8px 0; min-width: 160px; max-height: 300px; overflow-y: auto; backdrop-filter: blur(12px); opacity: 0; visibility: hidden; transition: all 0.2s; transform: translateY(10px); box-shadow: 0 10px 30px rgba(0,0,0,0.8); }
+.sv-menu { position: absolute; bottom: 100%; right: 0; margin-bottom: 8px; background: rgba(20,20,20,.98); border: 1px solid rgba(255,255,255,.16); border-radius: 12px; padding: 4px; min-width: 0; overflow-y: auto; color: #fff; opacity: 0; visibility: hidden; box-shadow: 0 10px 30px rgba(0,0,0,.65); }
 .sv-menu.sv-menu--open { opacity: 1; visibility: visible; transform: translateY(0); }
-.sv-menu .subtitle-sync { margin: 8px; min-width: 246px; }
+.sv-menu .subtitle-sync { margin: 4px 0 0; padding: 8px; min-width: 0; }
 .sv-menu .subtitle-sync .subtitle-sync__buttons button { white-space: nowrap; overflow-wrap: normal; }
-.sv-player #sv-sub-menu { transition-property: opacity, visibility, transform; }
-.sv-menu button { display: block; width: 100%; text-align: left; padding: 8px 16px; background: transparent; border: none; color: #ccc; font-size: 14px; cursor: pointer; transition: background 0.2s, color 0.2s; white-space: nowrap; }
+.sv-player #sv-sub-menu { width: min(320px, var(--sv-menu-width, 85vw)); }
+.sv-player #sv-sub-menu.sv-menu--open:not(.sv-menu--short) { display: grid; grid-template-rows: minmax(0, 1fr) auto; overflow: hidden; }
+.sv-menu__choices { min-height: 0; scrollbar-width: thin; }
+.sv-menu:not(.sv-menu--short) .sv-menu__choices { overflow-y: auto; }
+.sv-menu button { display: block; width: 100%; text-align: left; padding: 6px 10px; background: transparent; border: none; border-radius: 7px; color: #e3e3e3; font-size: 14px; cursor: pointer; transition: background .2s, color .2s; }
 .sv-menu button:hover { background: rgba(255,255,255,0.1); color: #fff; }
-.sv-menu button.active { color: var(--red); font-weight: 700; }
+.sv-menu button.active { background: rgba(255,255,255,.12); box-shadow: inset 2px 0 var(--red); color: #fff; font-weight: 700; }
+.sv-menu button:disabled { opacity: .5; cursor: default; }
+.sv-menu button.sv-menu__item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.sv-menu__item strong, .sv-menu__item small, .sv-menu__tag { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sv-menu__item strong { font-weight: 600; }
+.sv-menu__item small { font-size: .75rem; color: #bbb; }
+.sv-menu__tag { max-width: 7rem; border: 1px solid #666; border-radius: 1rem; padding: 2px 6px; font-size: .72rem; color: #ddd; }
+.sv-menu.sv-menu--open button:focus-visible { outline-offset: -2px; }
 .sv-player__back { min-width: 44px; min-height: 44px; }
 .sv-player__status { align-self: center; max-width: 90%; padding: 8px 12px; border-radius: 8px; background: rgba(0,0,0,.9); color: #fff; text-align: center; }
 .sv-player button:focus-visible, .sv-player input:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
-.sv-player .sv-menu { max-width: min(300px, 85vw); max-height: min(240px, 45dvh); }
+.sv-player .sv-menu { width: min(260px, var(--sv-menu-width, 85vw)); max-height: min(360px, var(--sv-menu-height, 45dvh)); }
+.sv-player .sv-menu.sv-menu--open { animation: sv-menu-in .16s ease-out; }
+@keyframes sv-menu-in { from { opacity: 0; transform: translateY(4px); } }
 .sv-player .sv-menu button { min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 640px) {
     .sv-player__top { padding: 4px 8px; gap: 8px; }
@@ -3155,7 +3167,7 @@ kbd {
     .sv-player__controls { flex-wrap: wrap; gap: 0 8px; }
     .sv-volume-slider { width: 56px; }
     .sv-player__timeline { gap: 8px; }
-    .sv-player .sv-menu { margin-bottom: 4px; max-height: 130px; }
+    .sv-player .sv-menu { margin-bottom: 4px; }
 }
 @media (min-width: 1800px) {
     .sv-btn, .sv-player__back { min-width: 56px; min-height: 56px; }
@@ -3168,6 +3180,7 @@ kbd {
 }
 @media (prefers-reduced-motion: reduce) {
     .sv-player, .sv-player .sv-menu, .sv-player button { transition: none; }
+    .sv-player .sv-menu.sv-menu--open { animation: none; }
 }
 
 .media-actions {
@@ -3457,6 +3470,32 @@ kbd {
 .library-toolbar .filter-select,
 .library-toolbar .button { min-height: 42px; border-radius: 8px; }
 .library-summary { margin: 14px 0 20px; min-height: 18px; color: var(--text3); font-size: 12px; }
+#library-section { scroll-margin-block-start: calc(var(--nav-height) + 10px); }
+#clear-download-job { margin-block-end: 14px; }
+.recent-download { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); }
+.recent-download > div { min-width: 0; overflow-wrap: anywhere; }
+.recent-download small { display: block; margin-top: 3px; color: var(--text2); }
+.recent-download a { min-height: 44px; }
+.library-skeleton { display: grid; gap: 10px; }
+.downloads-page [hidden] { display: none !important; }
+.library-skeleton__row {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr);
+    gap: 12px;
+    align-items: center;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+}
+.library-skeleton__row i { display: block; border-radius: 5px; background: var(--surface3); }
+.library-skeleton__row > i { height: 44px; }
+.library-skeleton__row div i { height: 9px; width: min(58%, 16rem); }
+.library-skeleton__row div i + i { margin-top: 9px; width: min(36%, 9rem); }
+@media (prefers-reduced-motion: no-preference) {
+    .library-skeleton__row i { animation: sv-placeholder-pulse 1.4s ease-in-out .18s infinite alternate; }
+}
+@keyframes sv-placeholder-pulse { to { opacity: .55; } }
 .fm-row__origin { display: block; color: var(--text3); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .local-library[aria-busy="true"] { opacity: .65; }
 .downloads-section nav { margin-top: 24px; align-items: center; font-size: 12px; color: var(--text3); }

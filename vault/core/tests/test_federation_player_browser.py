@@ -26,10 +26,15 @@ def test_local_source_is_available_while_federation_is_pending(discovery_page):
     """)
     page.goto("https://streamvault.test/media/7?type=movie")
     page.wait_for_function("typeof window.releaseFederation === 'function'")
-    expect(page.locator("#source-select")).to_contain_text("This server")
+    local = page.get_by_role("button", name="This server Downloaded")
+    expect(local).to_have_attribute("aria-pressed", "true")
+    expect(page.locator('#device-download-button')).to_be_enabled()
+    expect(page.locator('#device-download-button')).to_have_attribute('title', '')
+    local.focus()
     page.evaluate("window.releaseFederation(); undefined")
-    expect(page.locator("#source-select")).to_contain_text("Peer server")
-    expect(page.locator("#source-select option:checked")).to_contain_text("This server")
+    expect(page.locator("#source-list")).to_contain_text("Peer server")
+    expect(local).to_have_attribute("aria-pressed", "true")
+    expect(local).to_be_focused()
 
 
 def test_external_sources_remain_available_when_federation_stalls(discovery_page):

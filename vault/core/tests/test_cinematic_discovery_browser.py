@@ -106,6 +106,7 @@ def test_detail_has_cinematic_artwork_without_moving_playback_contracts(discover
     ui, page = discovery_page, discovery_page.page
     artwork(page)
     ui.payloads['/api/tmdb/movie/7'] = {**ui.movie, 'poster_path': 'https://artwork.example/portrait.svg', 'backdrop_path': '/backdrop.jpg', 'overview': 'A cinematic fixture overview.', 'genres': [{'name': 'Drama'}], 'runtime': 110}
+    ui.payloads['/api/stream/resolve/7'] = [{'type': 'embed', 'source': 'Server', 'url': '/embed'}]
     page.goto('https://streamvault.test/media/7?type=movie')
     expect(page.locator('#detail-title')).to_have_text('Example')
     expect(page.locator('#detail-poster img')).to_have_attribute('src', 'https://artwork.example/portrait.svg')
@@ -116,7 +117,7 @@ def test_detail_has_cinematic_artwork_without_moving_playback_contracts(discover
     assert abs(poster['height'] / poster['width'] - 1.5) < .01
     expect(page.locator('#detail-genres')).to_have_text('Drama')
     expect(page.locator('#detail-meta')).to_contain_text('110 min')
-    for selector in ['#play-button', '#favorite-button', '#download-button', '#source-select', '#fullscreen-button', '#subtitle-lang-select', '#subtitle-size-slider']:
+    for selector in ['#play-button', '#favorite-button', '#download-button', '#source-list', '#fullscreen-button', '#subtitle-lang-select', '#subtitle-size-slider']:
         expect(page.locator(selector)).to_be_visible()
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     assert sum(path == '/api/tmdb/movie/7' for path, _ in ui.calls) == 1

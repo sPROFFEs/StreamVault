@@ -211,9 +211,13 @@ class LibraryIndex:
                 f"SELECT data FROM entries WHERE path IN ({matching_paths}) AND status IN ('parsed','manual')"
                 " ORDER BY mtime DESC,path DESC", values)]
 
-    def page(self, query, kind, sort, page, page_size):
+    def page(self, query, kind, sort, page, page_size, job_id=None):
         self.ensure_initialized()
         filters, args = [_VISIBLE], []
+        if job_id:
+            # Use the path index to restrict results to this job's directory.
+            filters.append("path >= ? AND path < ?")
+            args.extend((f"{job_id}/", f"{job_id}0"))
         if kind != "all":
             filters.append("kind=?")
             args.append(kind)

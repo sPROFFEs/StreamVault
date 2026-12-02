@@ -6,18 +6,27 @@
     const spanish = window.APP_LANG === "es";
     const text = (en, es) => spanish ? es : en;
     const visibleRow = key => prefs?.home_visibility?.[key] !== false;
-    let trendingFailed = false;
+    const railScrollBehavior = () => matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+    let activeRequest, heroSkeleton;
 
-    async function fetchJSON(url) {
+    async function fetchJSON(url, signal) {
+        if (signal.aborted) return null;
+        const request = new AbortController();
+        const abort = () => request.abort();
+        signal.addEventListener('abort', abort, {once: true});
+        const timeout = setTimeout(abort, 10000);
         try {
-            const r = await fetch(url, { credentials: "same-origin" });
+            const r = await fetch(url, { credentials: "same-origin", signal: request.signal });
             if (!r.ok) return null;
             return await r.json();
-        } catch (e) { return null; }
+        } catch (_) { return null; }
+        finally {
+            clearTimeout(timeout);
+            signal.removeEventListener('abort', abort);
+        }
     }
 
     let prefs = null;
-    let trending = { movies: [], tv: [] };
 
     function attachRailControls(row) {
         if (!row || row.dataset.hasRailControls) return;
@@ -34,7 +43,7 @@
         prev.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M15 18l-6-6 6-6"/></svg>`;
         prev.addEventListener("click", (e) => {
             e.preventDefault();
-            row.scrollBy({ left: -Math.max(280, row.clientWidth * 0.75), behavior: "smooth" });
+            row.scrollBy({ left: -Math.max(280, row.clientWidth * 0.75), behavior: railScrollBehavior() });
         });
 
         const next = document.createElement("button");
@@ -44,7 +53,7 @@
         next.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M9 18l6-6-6-6"/></svg>`;
         next.addEventListener("click", (e) => {
             e.preventDefault();
-            row.scrollBy({ left: Math.max(280, row.clientWidth * 0.75), behavior: "smooth" });
+            row.scrollBy({ left: Math.max(280, row.clientWidth * 0.75), behavior: railScrollBehavior() });
         });
 
         wrapper.appendChild(prev);
@@ -86,8 +95,8 @@
         hero.querySelector(".hero-overview").textContent = item.overview || "";
     }
 
-    async function loadHistory() {
-        const hist = await fetchJSON("/api/library/history");
+    async function loadHistory(signal) {
+        const hist = await fetchJSON("/api/library/history", signal);
         if (!hist || !hist.items) return [];
         return hist.items.map((h) => ({
             ...h,
@@ -99,26 +108,32 @@
         }));
     }
 
-    async function loadTrending() {
-        const [m, t] = await Promise.all([
-            fetchJSON("/api/tmdb/trending/movie"),
-            fetchJSON("/api/tmdb/trending/tv"),
-        ]);
-        trendingFailed = m === null && t === null;
-        trending.movies = (Array.isArray(m) ? m : (m && (m.results || m.items))) || [];
-        trending.tv = (Array.isArray(t) ? t : (t && (t.results || t.items))) || [];
-        trending.movies.forEach((x) => (x.media_type = "movie"));
-        trending.tv.forEach((x) => (x.media_type = "tv"));
+    async function loadTrending(signal) {
+        const [movie, tv] = await Promise.all(['movie', 'tv'].map(async type => {
+            const data = await fetchJSON(`/api/tmdb/trending/${type}`, signal);
+            const items = (Array.isArray(data) ? data : data?.results || data?.items || []).map(item => ({...item, media_type: type}));
+            const row = type === 'movie' ? 'trending-movies' : 'trending-tv';
+            if (!signal.aborted) renderRail(row, items.slice(0, 18));
+            return {items, failed: data === null};
+        }));
+        if (signal.aborted) return;
+        const hero = $('#hero');
+        hero.classList.remove('home-skeleton');
+        hero.removeAttribute('role');
+        const featured = movie.items[0] || tv.items[0];
+        if (featured) renderHero(featured);
+        else renderHomeFeedback(movie.failed && tv.failed);
+        restoreFocus();
     }
 
-    async function fetchRecommendations(item) {
+    async function fetchRecommendations(item, signal) {
         if (!item) return [];
         const mt = item.media_type === "tv" ? "tv" : "movie";
         const id = item.tmdb_id || item.id;
-        let data = await fetchJSON(`/api/tmdb/${mt}/${id}/recommendations`);
+        let data = await fetchJSON(`/api/tmdb/${mt}/${id}/recommendations`, signal);
         let results = (Array.isArray(data) ? data : (data && (data.results || data.items))) || [];
-        if (!results.length) {
-            data = await fetchJSON(`/api/tmdb/${mt}/${id}/similar`);
+        if (!results.length && !signal.aborted) {
+            data = await fetchJSON(`/api/tmdb/${mt}/${id}/similar`, signal);
             results = (Array.isArray(data) ? data : (data && (data.results || data.items))) || [];
         }
         return results.map((entry) => ({ ...entry, media_type: mt }));
@@ -131,24 +146,24 @@
         { id: "scifi", title: text("Science Fiction", "Ciencia ficción"), mediaType: "movie", genre: 878 },
     ];
 
-    async function loadGenreRows() {
+    async function loadGenreRows(signal) {
         const host = $("#genre-rows");
         if (!host) return;
-        const results = await Promise.all(genreRows.map(async (row) => {
-            const data = await fetchJSON(`/api/tmdb/discover/${row.mediaType}?with_genres=${row.genre}&sort_by=popularity.desc`);
-            const items = (Array.isArray(data) ? data : (data && (data.results || data.items))) || [];
-            return { ...row, items: items.map((item) => ({ ...item, media_type: row.mediaType })) };
-        }));
-        host.innerHTML = "";
-        results.filter((row) => row.items.length).forEach((row) => {
+        await Promise.all(genreRows.map(async row => {
             const section = document.createElement("section");
             section.className = "section";
+            section.hidden = true;
             section.innerHTML = `<h2 class="section-title">${row.title}</h2><div class="scroll-row" id="genre-${row.id}-row"></div>`;
-            const scrollRow = section.querySelector(".scroll-row");
-            window.SVMediaCard.renderInto(scrollRow, row.items.slice(0, 18));
-            attachRailControls(scrollRow);
             host.appendChild(section);
-        });
+            const data = await fetchJSON(`/api/tmdb/discover/${row.mediaType}?with_genres=${row.genre}&sort_by=popularity.desc`, signal);
+            const items = Array.isArray(data) ? data : data?.results || data?.items || [];
+            if (signal.aborted || !items.length) return;
+            const scrollRow = section.querySelector(".scroll-row");
+            window.SVMediaCard.renderInto(scrollRow, items.slice(0, 18).map(item => ({...item, media_type: row.mediaType})));
+            attachRailControls(scrollRow);
+            section.hidden = false;
+            restoreFocus();
+        }));
     }
 
     function rowsTemplate() {
@@ -162,15 +177,15 @@
                 <h2 class="section-title">${text("Because You Watched", "Porque viste")} <span id="similar-tag" style="font-size:14px;color:var(--text3);letter-spacing:0"></span></h2>
                 <div class="scroll-row" id="similar-row"></div>
             </section>
-            <section class="section" id="row-trending-movies">
+            <section class="section" id="row-trending-movies" hidden>
                 <h2 class="section-title">${text("Trending Movies", "Películas en tendencia")}</h2>
                 <div class="scroll-row" id="trending-movies-row"></div>
             </section>
-            <section class="section" id="row-trending-tv">
+            <section class="section" id="row-trending-tv" hidden>
                 <h2 class="section-title">${text("Trending Series", "Series en tendencia")}</h2>
                 <div class="scroll-row" id="trending-tv-row"></div>
             </section>
-            <section class="section" id="row-top-rated">
+            <section class="section" id="row-top-rated" hidden>
                 <h2 class="section-title">${text("Top Rated", "Mejor valoradas")}</h2>
                 <div class="scroll-row" id="top-rated-row"></div>
             </section>
@@ -189,60 +204,49 @@
         r("#row-top-rated", "top_rated");
     }
 
-    async function buildHome() {
-        const host = $("#home-host");
-        if (!host) return;
-        host.innerHTML = rowsTemplate();
-
-        const M = trending.movies, T = trending.tv;
-        const allTrending = [];
-        for (let i = 0; i < Math.max(M.length, T.length); i++) {
-            if (M[i]) allTrending.push(M[i]);
-            if (T[i]) allTrending.push(T[i]);
-        }
-        const featured = allTrending[0];
-        if (featured) renderHero(featured);
-        else {
-            $("#hero").innerHTML = `<div id="home-feedback" class="home-feedback" role="${trendingFailed ? "alert" : "status"}">
+    function renderHomeFeedback(trendingFailed) {
+        $("#hero").innerHTML = `<div id="home-feedback" class="home-feedback" role="${trendingFailed ? "alert" : "status"}">
                 <h1>${text("Discover", "Descubrir")}</h1>
                 <p>${trendingFailed ? text("Could not load recommendations.", "No se pudieron cargar las recomendaciones.") : text("No recommendations available yet.", "Todavía no hay recomendaciones.")}</p>
                 <div><button id="retry-home" class="button" type="button">${text("Retry", "Reintentar")}</button>
                 <a class="button" href="/browse">${text("Browse catalog", "Explorar catálogo")}</a></div></div>`;
-            $("#retry-home").addEventListener("click", init);
-        }
-        // Show the primary rails before optional personal recommendations finish.
-        window.SVMediaCard.renderInto($("#trending-movies-row"), M.slice(0, 18));
-        attachRailControls($("#trending-movies-row"));
-        window.SVMediaCard.renderInto($("#trending-tv-row"), T.slice(0, 18));
-        attachRailControls($("#trending-tv-row"));
-        $("#row-trending-movies").hidden = !M.length;
-        $("#row-trending-tv").hidden = !T.length;
-        applyVisibility();
+        $("#retry-home").addEventListener("click", init);
+    }
 
-        const history = visibleRow("continue") || visibleRow("similar") ? await loadHistory() : [];
+    function renderRail(id, items, options = {}) {
+        const row = $(`#${id}-row`);
+        if (!row || !items.length || !visibleRow(id.replaceAll('-', '_'))) return;
+        window.SVMediaCard.renderInto(row, items, options);
+        attachRailControls(row);
+        row.closest('.section').hidden = false;
+        restoreFocus();
+    }
+
+    async function loadPersonalRows(signal) {
+        if (!visibleRow("continue") && !visibleRow("similar")) return;
+        const history = await loadHistory(signal);
+        if (signal.aborted) return;
         const inProgress = history.filter((h) => h.progress_pct > 1 && h.progress_pct < 95).slice(0, 12);
-        if (inProgress.length && visibleRow("continue")) {
-            $("#row-continue").hidden = false;
-            window.SVMediaCard.renderInto($("#continue-row"), inProgress);
-            attachRailControls($("#continue-row"));
-        }
+        renderRail('continue', inProgress, {resume: true, actions: true});
 
         const seed = history[Math.floor(Math.random() * Math.min(history.length, 5))];
         if (seed && visibleRow("similar")) {
-            const sim = await fetchRecommendations(seed);
-            if (sim.length) {
-                $("#row-similar").hidden = false;
+            const sim = await fetchRecommendations(seed, signal);
+            if (!signal.aborted && sim.length) {
                 $("#similar-tag").textContent = seed.title || seed.name || "";
-                window.SVMediaCard.renderInto($("#similar-row"),
-                    sim.slice(0, 18).map((x) => ({ ...x, media_type: seed.media_type || "movie" })));
-                attachRailControls($("#similar-row"));
+                renderRail('similar', sim.slice(0, 18));
             }
         }
 
-        const [tm, tt] = visibleRow("top_rated") ? await Promise.all([
-            fetchJSON("/api/tmdb/discover/movie?sort_by=vote_average.desc&vote_count.gte=500"),
-            fetchJSON("/api/tmdb/discover/tv?sort_by=vote_average.desc&vote_count.gte=500"),
-        ]) : [null, null];
+    }
+
+    async function loadTopRated(signal) {
+        if (!visibleRow("top_rated")) return;
+        const [tm, tt] = await Promise.all([
+            fetchJSON("/api/tmdb/discover/movie?sort_by=vote_average.desc&vote_count.gte=500", signal),
+            fetchJSON("/api/tmdb/discover/tv?sort_by=vote_average.desc&vote_count.gte=500", signal),
+        ]);
+        if (signal.aborted) return;
         const topM = ((Array.isArray(tm) ? tm : (tm && (tm.results || tm.items))) || []).slice(0, 8).map(x => ({ ...x, media_type: "movie" }));
         const topT = ((Array.isArray(tt) ? tt : (tt && (tt.results || tt.items))) || []).slice(0, 8).map(x => ({ ...x, media_type: "tv" }));
         const top = [];
@@ -250,24 +254,19 @@
             if (topM[i]) top.push(topM[i]);
             if (topT[i]) top.push(topT[i]);
         }
-        window.SVMediaCard.renderInto($("#top-rated-row"), top);
-        attachRailControls($("#top-rated-row"));
-        $("#row-top-rated").hidden = !top.length;
-
-        await loadGenreRows();
-
-        applyVisibility();
-        restoreFocus();
+        renderRail('top-rated', top);
     }
 
     function restoreFocus() {
         try {
             const saved = JSON.parse(sessionStorage.getItem("sv_portal_return"));
             if (!saved || Date.now() - saved.time > 300000) return;
+            const row = document.getElementById(saved.row);
+            const link = [...(row?.querySelectorAll('a') || [])].find(a => a.getAttribute('href') === saved.href);
+            if (!link || link.closest('[hidden]')) return;
             requestAnimationFrame(() => {
-                const row = document.getElementById(saved.row) || $("#home-host");
-                const link = [...row.querySelectorAll("a")].find(a => a.getAttribute("href") === saved.href);
-                link?.focus({ preventScroll: true }); window.scrollTo(0, saved.scroll);
+                if (!link.isConnected || document.activeElement !== document.body) return;
+                link.focus({ preventScroll: true }); window.scrollTo(0, saved.scroll);
             });
             sessionStorage.removeItem("sv_portal_return");
         } catch (_) {}
@@ -288,9 +287,20 @@
     });
 
     async function init() {
+        const host = $("#home-host");
+        if (!host) return;
+        activeRequest?.abort();
+        activeRequest = new AbortController();
+        const {signal} = activeRequest;
         prefs = window.SVPrefs || null;
-        await loadTrending();
-        await buildHome();
+        heroSkeleton ||= host.querySelector('.home-skeleton')?.cloneNode(true);
+        host.innerHTML = rowsTemplate();
+        if (heroSkeleton) {
+            const placeholder = heroSkeleton.cloneNode(true);
+            placeholder.id = 'hero';
+            $('#hero').replaceWith(placeholder);
+        }
+        await Promise.all([loadTrending(signal), loadPersonalRows(signal), loadTopRated(signal), loadGenreRows(signal)]);
     }
 
     if (document.readyState === "loading") {

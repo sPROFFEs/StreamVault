@@ -256,7 +256,7 @@
         window.SVInitCustomPlayer(video, $('offline-player'), {title: `${current.title}${current.episode ? ` · ${current.episode}` : ''}`, duration: current.duration_seconds});
         applySubtitles(); lastSaved = Date.now();
         video.play().catch(error => { $('offline-status').textContent = error.name === 'NotAllowedError' ? text.play : text.unsupported; });
-        $('offline-player').scrollIntoView({block: 'center', behavior: 'smooth'});
+        $('offline-player').scrollIntoView({block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'});
     }
     function attachSubtitles() {
         const video = $('offline-video');
@@ -288,7 +288,8 @@
         const episodes = entries.filter(item => groupKey(item) === groupKey(entry) && item.status === 'complete');
         $('offline-series-controls').hidden = kind(entry) !== 'series';
         $('offline-season-select').replaceChildren(); $('offline-episode-select').replaceChildren();
-        [...new Set(episodes.map(seasonOf))].sort((a, b) => a - b).forEach(season => option($('offline-season-select'), season, `${text.season} ${season}`));
+        [...new Set(episodes.map(seasonOf))].sort((a, b) => a - b).forEach(season => option($('offline-season-select'), season,
+            season === 0 ? (es ? 'Especiales' : 'Specials') : `${text.season} ${season}`));
         $('offline-season-select').value = seasonOf(entry);
         [...new Map(episodes.filter(item => seasonOf(item) === seasonOf(entry)).map(item => [episodeOf(item), item])).values()]
             .sort((a, b) => episodeOf(a) - episodeOf(b)).forEach(item => option($('offline-episode-select'), episodeOf(item), `${text.episode} ${episodeOf(item)}${item.episode_title ? ` · ${item.episode_title}` : ''}`));
@@ -335,13 +336,16 @@
         $('offline-empty').textContent = entries.length ? text.noResults : text.empty;
         $('offline-count').textContent = `${groups.size} ${text.savedItems}`;
         for (const group of groups.values()) {
-            const entry = group.find(item => item.playback?.progress_seconds > 0) || [...group].sort((a, b) => seasonOf(a) - seasonOf(b) || episodeOf(a) - episodeOf(b))[0];
+            const inProgress = group.filter(item => item.status === 'complete' && item.playback?.progress_seconds > 0);
+            const entry = inProgress.sort((a, b) => (b.last_played_at || 0) - (a.last_played_at || 0))[0]
+                || [...group].sort((a, b) => seasonOf(a) - seasonOf(b) || episodeOf(a) - episodeOf(b))[0];
             const row = node('article', '', 'offline-item'), info = node('div', '', 'offline-item__info'), actions = node('div', '', 'offline-actions');
             const cover = button('', () => { returnFocus = cover; showDetail(entry); });
             cover.className = 'offline-cover'; cover.setAttribute('aria-label', `${text.details} · ${entry.title}`);
             cover.disabled = entry.status !== 'complete'; picture(cover, entry, coverUrls);
             info.append(node('h2', entry.title), node('p', [entry.year, kind(entry) === 'series' ? `${new Set(group.map(item => `${seasonOf(item)}:${episodeOf(item)}`)).size} ${text.episodes}` : text.movies,
                 bytes(group.reduce((sum, item) => sum + item.size_bytes, 0))].filter(Boolean).join(' · ')));
+            if (inProgress.length && entry.episode) info.append(node('p', `${text.continue} · ${entry.episode}`));
             if (entry.status === 'complete') actions.append(button(entry.playback?.progress_seconds > 0 ? text.continue : text.play, event => { returnFocus = event.currentTarget; showDetail(entry, true); }));
             else info.append(node('p', text.partial));
             const remove = button(text.remove, () => {

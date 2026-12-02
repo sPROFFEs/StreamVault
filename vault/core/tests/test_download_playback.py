@@ -133,6 +133,23 @@ def test_library_alias_preserves_search_and_pagination_without_redirect(client, 
     assert response.json() == client.get("/api/downloads/files" + query).json()
 
 
+def test_library_job_filter_returns_only_files_from_that_download(client, tmp_path):
+    job = '00000000-0000-4000-8000-000000000001'
+    other = '00000000-0000-4000-8000-000000000002'
+    for folder in (job, other):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / 'Show.S01E01.mp4').write_bytes(b'video')
+    (tmp_path / job / 'Show.S01E02.mp4').write_bytes(b'video')
+    response = client.get('/api/downloads/library', params={'job': job})
+    assert response.status_code == 200
+    result = response.json()
+    assert result['total'] == 2
+    assert {item['relative_path'] for item in result['series']} == {
+        f'{job}/Show.S01E01.mp4', f'{job}/Show.S01E02.mp4',
+    }
+    assert client.get('/api/downloads/library', params={'job': '../private'}).status_code == 422
+
+
 def test_library_filters_before_paginating_and_keeps_series_together(client, tmp_path):
     for name in ("Movie.mp4", "Alpha.S01E01.mkv", "Alpha.S01E02.mkv", "Beta.S02E01.mkv"):
         (tmp_path / name).write_bytes(b"video")

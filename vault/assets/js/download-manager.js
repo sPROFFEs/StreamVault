@@ -31,6 +31,7 @@ const T = {
         emptyLibraryHint: "Completed downloads will be grouped here as movies and series.",
         localOrigin: "This server",
         nodeOrigin: "Node",
+        viewFile: "View file", viewFiles: "View files", jobResults: n => `Completed download · ${n} ${n === 1 ? "file" : "files"}`,
     },
     es: {
         noActive: "No hay descargas en curso.",
@@ -63,8 +64,10 @@ const T = {
         emptyLibraryHint: "Las descargas terminadas aparecerán aquí agrupadas como películas y series.",
         localOrigin: "Este servidor",
         nodeOrigin: "Nodo",
+        viewFile: "Ver archivo", viewFiles: "Ver archivos", jobResults: n => `Descarga terminada · ${n} ${n === 1 ? "archivo" : "archivos"}`,
     },
 }[LANG];
+const JOB_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 
 // ------------------------------------------------------------------ //
 // State                                                               //
@@ -79,9 +82,11 @@ const state = {
     mediaType: "all",
     sort: "recent",
     origin: "all",
+    job: "",
     filterRevision: 0,
     searchTimer: null,
     openShows: new Set(),
+    closedJobShows: new Set(),
     jobsLoading: false,
     filesLoading: false,
     filesReloadPending: false,
@@ -92,9 +97,14 @@ const el = {
     activeList: document.getElementById("active-list"),
     activeEmpty: document.getElementById("active-empty"),
     activeCount: document.getElementById("active-count"),
+    activeStatus: document.getElementById("active-status"),
+    recentSection: document.getElementById("recent-downloads"),
+    recentList: document.getElementById("recent-list"),
+    clearJob: document.getElementById("clear-download-job"),
     libraryList: document.getElementById("library-list"),
     libraryEmpty: document.getElementById("library-empty"),
     libraryCount: document.getElementById("library-count"),
+    libraryPages: document.getElementById("library-pages"),
     libraryPrevious: document.getElementById("library-previous"),
     libraryNext: document.getElementById("library-next"),
     libraryPage: document.getElementById("library-page"),
@@ -104,6 +114,9 @@ const el = {
     libraryOrigin: document.getElementById("library-origin"),
     libraryReset: document.getElementById("library-reset"),
     librarySummary: document.getElementById("library-summary"),
+    libraryLoading: document.getElementById("library-loading"),
+    libraryError: document.getElementById("library-error"),
+    libraryRetry: document.getElementById("library-retry"),
     libraryEmptyTitle: document.getElementById("library-empty-title"),
     libraryEmptyDescription: document.getElementById("library-empty-description"),
     storageLabel: document.getElementById("storage-label"),
@@ -135,6 +148,8 @@ async function boot() {
     state.mediaType = ["movie", "series"].includes(params.get("type")) ? params.get("type") : "all";
     state.sort = ["title", "size"].includes(params.get("sort")) ? params.get("sort") : "recent";
     state.origin = /^(local|federated|peer:[1-9][0-9]*)$/.test(params.get("origin")) ? params.get("origin") : "all";
+    state.job = JOB_ID.test(params.get("job") || "") ? params.get("job") : "";
+    if (state.job) state.origin = "local";
     state.libraryPage = Math.max(1, parseInt(params.get("page"), 10) || 1);
     if (el.librarySearch) el.librarySearch.value = state.query;
     if (el.libraryType) el.libraryType.value = state.mediaType;
@@ -152,10 +167,20 @@ async function boot() {
         el.librarySearch.value = "";
         el.libraryType.value = "all";
         el.librarySort.value = "recent";
+        if (el.libraryOrigin) el.libraryOrigin.value = state.job ? "local" : "all";
+        changeLibraryFilters();
+    });
+    el.clearJob?.addEventListener("click", () => {
+        state.job = "";
         if (el.libraryOrigin) el.libraryOrigin.value = "all";
+        el.librarySearch?.focus({preventScroll: true});
         changeLibraryFilters();
     });
     el.refreshBtn.addEventListener("click", refresh);
+    el.libraryRetry?.addEventListener("click", () => {
+        el.librarySummary?.focus({preventScroll: true});
+        void loadFiles();
+    });
     el.activeList.addEventListener("click", event => {
         const button = event.target.closest(".resume-btn,.cancel-btn");
         const id = button?.closest("[data-job-id]")?.dataset.jobId;
@@ -256,11 +281,21 @@ async function loadJobs() {
             state.ytJobs[job.id] = job;
         }
         renderActive();
+        renderRecent();
+        if (el.activeStatus) el.activeStatus.hidden = true;
         if (completed) await loadFiles();
     } catch (e) {
-        if (e.name !== "AbortError") console.error("Error cargando descargas:", e);
+        if (e.name !== "AbortError") {
+            if (el.activeStatus) {
+                el.activeStatus.textContent = T.loadError;
+                el.activeStatus.hidden = false;
+            }
+            el.activeEmpty.hidden = true;
+            console.error("Error cargando descargas:", e);
+        }
     } finally {
         state.jobsLoading = false;
+        el.activeList.setAttribute("aria-busy", "false");
     }
 }
 
@@ -289,6 +324,29 @@ function renderActive() {
         }
     }
     for (const job of all) updateJobRow(job);
+}
+
+function renderRecent() {
+    if (!el.recentList) return;
+    const jobs = [...Object.values(state.torrentJobs), ...Object.values(state.ytJobs)]
+        .filter(job => job.status === "completed" && JOB_ID.test(job.id))
+        .sort((a, b) => (b.completed_at || Date.parse(b.created_at) / 1000 || 0) - (a.completed_at || Date.parse(a.created_at) / 1000 || 0))
+        .slice(0, 6);
+    const signature = JSON.stringify(jobs.map(job => [job.id, job.title, job.local_paths?.length]));
+    if (signature === state.recentSignature) return;
+    state.recentSignature = signature;
+    const focused = document.activeElement?.dataset.recentJob;
+    el.recentSection.hidden = !jobs.length;
+    el.recentList.innerHTML = jobs.map(job => {
+        const count = job.local_paths?.length || 1;
+        return `<div class="recent-download">
+            <div><strong>${escHtml(job.title || job.id)}</strong><small>${T.jobResults(count)}</small></div>
+            <a class="button button--ghost" data-recent-job="${job.id}" href="/downloads?job=${job.id}&amp;origin=local#library-section">${count > 1 ? T.viewFiles : T.viewFile}</a>
+        </div>`;
+    }).join("");
+    if (focused && JOB_ID.test(focused)) {
+        (el.recentList.querySelector(`[data-recent-job="${focused}"]`) || el.refreshBtn).focus({preventScroll: true});
+    }
 }
 
 function buildJobRow(job) {
@@ -417,9 +475,12 @@ function updateLibraryUrl() {
     if (state.mediaType !== "all") params.set("type", state.mediaType);
     if (state.sort !== "recent") params.set("sort", state.sort);
     if (state.origin !== "all") params.set("origin", state.origin);
+    if (state.job) params.set("job", state.job);
     if (state.libraryPage > 1) params.set("page", String(state.libraryPage));
     const query = params.toString();
-    window.history.replaceState({}, "", `${window.location.pathname}${query ? `?${query}` : ""}`);
+    window.history.replaceState({}, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
+    if (el.clearJob) el.clearJob.hidden = !state.job;
+    if (el.libraryOrigin) el.libraryOrigin.disabled = Boolean(state.job);
     if (el.libraryReset) el.libraryReset.disabled = !state.query && state.mediaType === "all" && state.sort === "recent" && state.origin === "all";
 }
 
@@ -436,8 +497,15 @@ async function loadFiles() {
     if (state.mediaType !== "all") params.set("media_type", state.mediaType);
     params.set("sort", state.sort);
     params.set("origin", state.origin);
+    if (state.job) params.set("job", state.job);
+    const hasCurrentResults = state.renderedLibraryRevision === revision;
+    if (el.libraryError) el.libraryError.hidden = true;
+    if (!hasCurrentResults && el.libraryPages) el.libraryPages.hidden = true;
+    el.libraryEmpty.hidden = true;
+    if (el.libraryLoading) el.libraryLoading.hidden = hasCurrentResults;
+    el.libraryList.hidden = !hasCurrentResults;
     el.libraryList.setAttribute("aria-busy", "true");
-    if (el.librarySummary) el.librarySummary.textContent = T.searching;
+    if (!hasCurrentResults && el.librarySummary) el.librarySummary.textContent = T.searching;
     try {
         const data = await fetchDownloadJson(`/api/downloads/library?${params}`, controller);
         // A slow response for the previous filter must not overwrite a newer search.
@@ -447,6 +515,7 @@ async function loadFiles() {
         if (el.libraryPrevious) el.libraryPrevious.disabled = data.page <= 1;
         if (el.libraryNext) el.libraryNext.disabled = data.page >= data.pages;
         if (el.libraryPage) el.libraryPage.textContent = `${data.page} / ${data.pages}`;
+        if (el.libraryPages) el.libraryPages.hidden = data.pages <= 1;
         state.files = data.files || [];
         if (el.libraryOrigin && Array.isArray(data.nodes)) {
             for (const node of data.nodes) {
@@ -458,15 +527,18 @@ async function loadFiles() {
             el.libraryOrigin.value = state.origin;
         }
         renderLibrary(data);
+        state.renderedLibraryRevision = revision;
         state.filesNeedReload = false;
     } catch (e) {
         if (revision !== state.filterRevision) return;
         state.filesNeedReload = true;
-        el.storageLabel.textContent = T.loadError;
+        if (state.renderedLibraryRevision === undefined) el.storageLabel.textContent = T.loadError;
+        if (el.libraryError) el.libraryError.hidden = false;
         if (el.librarySummary) el.librarySummary.textContent = T.loadError;
         console.error("Error cargando archivos:", e);
     } finally {
         state.filesLoading = false;
+        if (el.libraryLoading) el.libraryLoading.hidden = true;
         el.libraryList.setAttribute("aria-busy", "false");
         if (state.filesReloadPending && !state.pageHidden) {
             state.filesReloadPending = false;
@@ -483,8 +555,8 @@ function renderLibrary({ files, movies = [], series = [], used_bytes, quota_byte
     el.storageLabel.textContent = T.storage(formatBytes(used_bytes), formatBytes(quota_bytes));
 
     el.libraryCount.textContent = String(total ?? files.length);
-    if (el.librarySummary) el.librarySummary.textContent = T.results(total ?? files.length);
-    const filtered = !!state.query || state.mediaType !== "all" || state.origin !== "all";
+    if (el.librarySummary) el.librarySummary.textContent = (state.job ? T.jobResults : T.results)(total ?? files.length);
+    const filtered = !!state.query || state.mediaType !== "all" || state.origin !== "all" || !!state.job;
     if (el.libraryEmptyTitle) el.libraryEmptyTitle.textContent = filtered ? T.noResults : T.emptyLibrary;
     if (el.libraryEmptyDescription) el.libraryEmptyDescription.textContent = filtered ? T.noResultsHint : T.emptyLibraryHint;
 
@@ -494,6 +566,7 @@ function renderLibrary({ files, movies = [], series = [], used_bytes, quota_byte
         return;
     }
     el.libraryEmpty.hidden = true;
+    el.libraryList.hidden = false;
     el.libraryList.innerHTML = [
         movies.length ? buildLibrarySection(LANG === "es" ? "Películas" : "Movies", movies) : "",
         series.length ? buildSeriesSection("Series", series) : "",
@@ -511,6 +584,10 @@ function renderLibrary({ files, movies = [], series = [], used_bytes, quota_byte
             const title = showToggle.closest("[data-show]").dataset.show;
             if (open) state.openShows.add(title);
             else state.openShows.delete(title);
+            if (state.job) {
+                if (open) state.closedJobShows.delete(title);
+                else state.closedJobShows.add(title);
+            }
             return;
         }
         const playBtn = e.target.closest("[data-play]");
@@ -600,7 +677,7 @@ function buildSeriesSection(title, files) {
 
     let totalEpisodes = 0;
     const cards = showList.map(show => {
-        const open = state.openShows.has(show.title);
+        const open = state.openShows.has(show.title) || (Boolean(state.job) && !state.closedJobShows.has(show.title));
         const seasonNums = Object.keys(show.seasons).map(Number).sort((a, b) => a - b);
         const epCount = seasonNums.reduce((sum, sn) => sum + episodeCount(show.seasons[sn]), 0);
         totalEpisodes += epCount;
@@ -612,7 +689,7 @@ function buildSeriesSection(title, files) {
             return `
                 <div class="series-group__season">
                     <div class="series-group__season-header">
-                        <span>${LANG === "es" ? "Temporada" : "Season"} ${sn}</span>
+                        <span>${sn === 0 ? (LANG === "es" ? "Especiales" : "Specials") : `${LANG === "es" ? "Temporada" : "Season"} ${sn}`}</span>
                         <span class="badge badge--neutral">${episodeCount(eps)}</span>
                     </div>
                     <div class="fm-list series-group__episodes">${epRows}</div>

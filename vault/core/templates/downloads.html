@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ "Downloads" if lang == "en" else "Descargas" }} · StreamVault</title>
     {% include "_metadata.html" %}
-    <link rel="stylesheet" href="/assets/css/app.css?v=20261105-1">
+    <link rel="stylesheet" href="/assets/css/app.css?v=20261202-2">
     <link rel="stylesheet" href="/assets/css/ui-extras.css?v=20261008-1">
     <link rel="stylesheet" href="/assets/css/offline.css?v=20261024-1">
 </head>
@@ -40,25 +40,31 @@
                     <h2>{{ "Active downloads" if lang == "en" else "Descargas activas" }}</h2>
                     <p>{{ "Live speed, progress and estimated completion." if lang == "en" else "Velocidad, progreso y finalización estimada." }}</p>
                 </div>
-                <span class="badge badge--neutral" id="active-count">0</span>
+                <span class="badge badge--neutral" id="active-count">—</span>
             </div>
-            <div id="active-list" class="download-list"></div>
-            <div class="empty-state empty-state--rich" id="active-empty">
-                <div class="empty-state__icon empty-state__icon--text">0</div>
+            <p id="active-status" class="library-summary" role="status">{{ 'Loading active downloads…' if lang == 'en' else 'Cargando descargas activas…' }}</p>
+            <div id="active-list" class="download-list" aria-busy="true"></div>
+            <div class="empty-state empty-state--rich" id="active-empty" hidden>
                 <strong>{{ "No active downloads" if lang == "en" else "No hay descargas activas" }}</strong>
                 <p>{{ "Choose a movie or episode, then select one download source." if lang == "en" else "Elige una película o episodio y después una fuente de descarga." }}</p>
                 <a class="button button--primary" href="/browse">{{ "Browse catalog" if lang == "en" else "Explorar catálogo" }}</a>
             </div>
         </section>
 
-        <section class="downloads-section">
+        <section class="downloads-section" id="recent-downloads" aria-labelledby="recent-heading" hidden>
+            <div class="downloads-section__header"><h2 id="recent-heading">{{ 'Recently completed' if lang == 'en' else 'Terminadas recientemente' }}</h2></div>
+            <div id="recent-list" class="download-list"></div>
+        </section>
+
+        <section class="downloads-section" id="library-section">
             <div class="downloads-section__header">
                 <div>
                     <h2>{{ "Available library" if lang == "en" else "Biblioteca disponible" }}</h2>
                     <p>{{ "Completed movies and episodes on this server and connected nodes." if lang == "en" else "Películas y episodios terminados en este servidor y en los nodos conectados." }}</p>
                 </div>
-                <span class="badge badge--neutral" id="library-count">0</span>
+                <span class="badge badge--neutral" id="library-count">—</span>
             </div>
+            <button type="button" class="button button--ghost" id="clear-download-job" hidden>{{ 'Show all downloads' if lang == 'en' else 'Mostrar todas las descargas' }}</button>
             <div class="library-toolbar" role="search" aria-label="{{ 'Search downloaded content' if lang == 'en' else 'Buscar contenido descargado' }}">
                 <label class="library-search">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
@@ -91,14 +97,20 @@
                 </label>
                 <button id="library-reset" class="button button--ghost" type="button" disabled>{{ "Clear filters" if lang == "en" else "Limpiar filtros" }}</button>
             </div>
-            <p id="library-summary" class="library-summary" role="status" aria-live="polite"></p>
-            <div id="library-list" class="local-library"></div>
-            <div class="empty-state empty-state--rich" id="library-empty">
-                <div class="empty-state__icon empty-state__icon--text">0</div>
+            <p id="library-summary" class="library-summary" role="status" tabindex="-1">{{ 'Loading library…' if lang == 'en' else 'Cargando biblioteca…' }}</p>
+            <div id="library-loading" class="library-skeleton" aria-hidden="true">
+                {% for _ in range(3) %}<div class="library-skeleton__row"><i></i><div><i></i><i></i></div></div>{% endfor %}
+            </div>
+            <div class="empty-state empty-state--rich" id="library-error" hidden>
+                <strong>{{ 'Could not load the library' if lang == 'en' else 'No se pudo cargar la biblioteca' }}</strong>
+                <button id="library-retry" class="button" type="button">{{ 'Retry' if lang == 'en' else 'Reintentar' }}</button>
+            </div>
+            <div id="library-list" class="local-library" aria-busy="true"></div>
+            <div class="empty-state empty-state--rich" id="library-empty" hidden>
                 <strong id="library-empty-title">{{ "Library is empty" if lang == "en" else "La biblioteca está vacía" }}</strong>
                 <p id="library-empty-description">{{ "Completed downloads will be grouped here as movies and series." if lang == "en" else "Las descargas terminadas aparecerán aquí agrupadas como películas y series." }}</p>
             </div>
-            <nav class="downloads-section__header" aria-label="{{ 'Library pages' if lang == 'en' else 'Páginas de biblioteca' }}">
+            <nav id="library-pages" class="downloads-section__header" aria-label="{{ 'Library pages' if lang == 'en' else 'Páginas de biblioteca' }}" hidden>
                 <button id="library-previous" class="button" disabled>{{ "Previous" if lang == "en" else "Anterior" }}</button>
                 <span id="library-page">1 / 1</span>
                 <button id="library-next" class="button" disabled>{{ "Next" if lang == "en" else "Siguiente" }}</button>
@@ -151,8 +163,8 @@
 
     <script>window.APP_LANG = "{{ lang }}"; window.IS_ADMIN = {{ 'true' if is_admin else 'false' }};</script>
     <script defer src="/assets/js/offline-store.js?v=20261024-1"></script>
-    <script defer src="/assets/js/offline-ui.js?v=20261111-1"></script>
+    <script defer src="/assets/js/offline-ui.js?v=20261202-2"></script>
     <script defer src="/assets/js/local-player.js?v=20261122-2"></script>
-    <script defer src="/assets/js/download-manager.js?v=20261127-3"></script>
+    <script defer src="/assets/js/download-manager.js?v=20261202-2"></script>
 </body>
 </html>

@@ -8,12 +8,15 @@ const MTYPE     = (window.MEDIA_TYPE === "series" ? "tv" : window.MEDIA_TYPE) ||
 const T = {
     en: {
         loading: "Loading…",
-        play: "Play", save: "Save", removeFav: "Saved ✓",
+        play: "Play", save: "Add to my list", removeFav: "In my list ✓",
         download: "Download", fullscreen: "Fullscreen",
+        offlineSourceHint: "Select a local or federated source",
         noSynopsis: "No synopsis available.",
         movie: "Movie", series: "Series", unrated: "unrated",
         seasonLabel: (n) => n === 0 ? "Specials" : `Season ${n}`,
         episodeLabel: (n, t) => `E${n} · ${t}`,
+        nextEpisode: "Next episode", episodeError: "Could not load episodes.",
+        noEpisodes: "No episodes available for this season.",
         untitled: "Untitled",
         searchingSources: "Looking for sources…",
         sourcesFound: (n) => `${n} sources found.`,
@@ -41,9 +44,10 @@ const T = {
         saveErr: "Could not update favorites.",
         audioTrack: (i) => `Track ${i + 1}`,
         checkingSubs: "Checking subtitles…",
-        checking: "checking", pending: "pending",
-        tracks: (n) => `${n} tracks`,
-        noLang: "no language", notIndexed: "not indexed", manual: "manual",
+        noSubtitles: "No subtitles found for this language.",
+        newTab: "Opens in a new tab",
+        tracks: (n) => n === 1 ? "1 track" : `${n} tracks`,
+        noLang: "no language",
         subErr: "Subtitle query failed.",
         back: "← Catalog",
         subOverlayActive: "Subtitles overlay active for embed player.",
@@ -54,12 +58,15 @@ const T = {
     },
     es: {
         loading: "Cargando…",
-        play: "Reproducir", save: "Guardar", removeFav: "Guardado ✓",
+        play: "Reproducir", save: "Añadir a mi lista", removeFav: "En mi lista ✓",
         download: "Descargar", fullscreen: "Pantalla completa",
+        offlineSourceHint: "Selecciona una fuente local o federada",
         noSynopsis: "Sin sinopsis disponible.",
         movie: "Pelicula", series: "Serie", unrated: "sin rating",
         seasonLabel: (n) => n === 0 ? "Especiales" : `Temporada ${n}`,
         episodeLabel: (n, t) => `E${n} · ${t}`,
+        nextEpisode: "Siguiente episodio", episodeError: "No se pudieron cargar los episodios.",
+        noEpisodes: "No hay episodios disponibles en esta temporada.",
         untitled: "Sin titulo",
         searchingSources: "Buscando fuentes…",
         sourcesFound: (n) => `${n} fuentes encontradas.`,
@@ -86,10 +93,11 @@ const T = {
         notifyBody: (t) => `"${t}" disponible sin conexión.`,
         saveErr: "No se pudo actualizar favoritos.",
         audioTrack: (i) => `Pista ${i + 1}`,
-        checkingSubs: "Consultando subtitulos…",
-        checking: "revisando", pending: "pendiente",
-        tracks: (n) => `${n} pistas`,
-        noLang: "sin idioma", notIndexed: "sin indexar", manual: "manual",
+        checkingSubs: "Consultando subtítulos…",
+        noSubtitles: "No hay subtítulos para este idioma.",
+        newTab: "Abre en otra pestaña",
+        tracks: (n) => n === 1 ? "1 pista" : `${n} pistas`,
+        noLang: "sin idioma",
         subErr: "Error consultando subtitulos.",
         back: "← Catalogo",
         subOverlayActive: "Capa de subtitulos activa para reproductor embed.",
@@ -160,7 +168,11 @@ const el = {
     seriesControls:    document.getElementById("series-controls"),
     seasonSelect:      document.getElementById("season-select"),
     episodeSelect:     document.getElementById("episode-select"),
+    nextEpisodeBtn:    document.getElementById("next-episode-button"),
+    retryEpisodes:     document.getElementById("retry-episodes"),
     sourceSelect:      document.getElementById("source-select"),
+    sourceList:        document.getElementById("source-list"),
+    sourceSummary:     document.getElementById("source-summary"),
     audioWrapper:      document.getElementById("audio-wrapper"),
     audioSelect:       document.getElementById("audio-select"),
     subtitleBadge:     document.getElementById("subtitle-badge"),
@@ -203,6 +215,16 @@ async function boot() {
     document.addEventListener("webkitfullscreenchange", _onFsChange);
 
     el.sourceSelect.addEventListener("change", onSourceChange);
+    el.sourceList.addEventListener("click", (event) => {
+        const choice = event.target.closest("[data-source-index]");
+        if (!choice) return;
+        if (el.sourceSelect.value === choice.dataset.sourceIndex) {
+            if (el.playerContainer.querySelector(".player-placeholder button")) void playCurrentItem();
+            return;
+        }
+        el.sourceSelect.value = choice.dataset.sourceIndex;
+        el.sourceSelect.dispatchEvent(new Event("change"));
+    });
     el.subtitleLangSelect?.addEventListener("change", async () => {
         state.subtitleLangPref = el.subtitleLangSelect.value;
         state.subtitleAutoActivated = false;
@@ -229,6 +251,13 @@ async function boot() {
         el.seriesControls.style.display = "grid";
         el.seasonSelect.addEventListener("change", () => void changeEpisode(true));
         el.episodeSelect.addEventListener("change", () => void changeEpisode(false));
+        el.nextEpisodeBtn.addEventListener("click", () => void advanceEpisode());
+        el.retryEpisodes.addEventListener("click", async () => {
+            const params = new URLSearchParams(location.search);
+            const episode = params.get('s') === el.seasonSelect.value ? params.get('e') : null;
+            await changeEpisode(true, false, episode);
+            if (el.retryEpisodes.hidden) el.episodeSelect.focus({preventScroll: true});
+        });
     }
 
     const back = document.getElementById("detail-back");
@@ -258,10 +287,10 @@ async function loadDetailMetadata() {
     }
     el.favoriteBtn.disabled = false;
     if (retrying) el.favoriteBtn.focus();
-    if (MTYPE === "tv") await loadSeasons();
+    const episodesReady = MTYPE !== "tv" || await loadSeasons();
 
     void checkFavorite();
-    loadEpisodeSources();
+    if (episodesReady) loadEpisodeSources();
     return true;
 }
 
@@ -279,16 +308,23 @@ async function loadSubtitlePreferences() {
 
 }
 
-function loadEpisodeSources() {
+function loadEpisodeSources(playNext = false) {
     const episode = episodeIdentity();
-    void loadProgress();
+    const progress = loadProgress();
     void autoLoadStreams();
+    const streamRequest = state.streamController;
+    const attempt = state.sourceAttempt;
+    if (playNext) void progress.then(() => {
+        if (state.sourceAttempt === attempt && state.streamController === streamRequest && !streamRequest.signal.aborted && (state.streamsLoading || state.streams.length)) {
+            void playCurrentItem();
+        }
+    });
     void loadSubtitlePreferences().then(() => {
         if (episode === episodeIdentity() && !state.pageHidden) return loadSubtitles();
     });
 }
 
-async function changeEpisode(seasonChanged) {
+async function changeEpisode(seasonChanged, playNext = false, preferredEpisode = null) {
     state.streamController?.abort();
     state.progressController?.abort();
     state.subtitleController?.abort();
@@ -296,7 +332,8 @@ async function changeEpisode(seasonChanged) {
     destroyPlayer();
     resetPlayerPlaceholder();
     state._playPending = false;
-    state.streams = [];
+    renderSourceChoices([], T.searchingSources);
+    updateDeviceDownloadButton();
     state.currentProgress = null;
     state.localSubtitles = [];
     state.remoteSubtitles = [];
@@ -304,7 +341,51 @@ async function changeEpisode(seasonChanged) {
     state.failedSources.clear();
     setBtnLabel(el.playBtn, T.play);
     renderAvailableSubtitles();
-    if (!seasonChanged || await loadEpisodes()) loadEpisodeSources();
+    if (seasonChanged && !await loadEpisodes(preferredEpisode)) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set("s", el.seasonSelect.value);
+    url.searchParams.set("e", el.episodeSelect.value);
+    window.history.replaceState(window.history.state, "", url);
+    updateNextEpisodeButton();
+    loadEpisodeSources(playNext);
+}
+
+function nextEpisodeChoice() {
+    if (!el.episodeSelect?.value) return null;
+    const episodes = Array.from(el.episodeSelect.options, option => Number(option.value));
+    const episode = Math.min(...episodes.filter(number => number > Number(el.episodeSelect.value)));
+    if (Number.isFinite(episode)) return {episode: String(episode)};
+    const seasons = Array.from(el.seasonSelect.options, option => Number(option.value));
+    const season = Math.min(...seasons.filter(number => number > Number(el.seasonSelect.value)));
+    return Number.isFinite(season) ? {season: String(season)} : null;
+}
+
+function updateNextEpisodeButton() {
+    if (el.nextEpisodeBtn) el.nextEpisodeBtn.hidden = !nextEpisodeChoice();
+}
+
+async function advanceEpisode() {
+    const target = nextEpisodeChoice();
+    if (!target) return;
+    const seasonChanged = Boolean(target.season);
+    if (seasonChanged) el.seasonSelect.value = target.season;
+    else el.episodeSelect.value = target.episode;
+    await changeEpisode(seasonChanged, true);
+    el.playBtn.focus({preventScroll: true});
+}
+
+function showNextEpisode(video) {
+    if (MTYPE !== "tv" || !el.playerContainer.contains(video) || !nextEpisodeChoice() ||
+        el.playerContainer.querySelector('[data-next-episode]')) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'button button--primary player-next-episode';
+    button.dataset.nextEpisode = '';
+    button.textContent = T.nextEpisode;
+    button.addEventListener('click', () => void advanceEpisode(), {once: true});
+    el.playerContainer.append(button);
+    if (el.playerContainer.contains(document.activeElement)) button.focus({preventScroll: true});
+    video.addEventListener('play', () => button.remove(), {once: true});
 }
 
 /* ------------------------------------------------------------------ */
@@ -380,9 +461,10 @@ async function loadSeasons() {
         if (seasons.some(season => String(season.season_number) === requestedSeason)) el.seasonSelect.value = requestedSeason;
         else if (seasons.some(season => season.season_number === 1)) el.seasonSelect.value = "1";
 
-        await loadEpisodes(params.get("e"));
+        return await loadEpisodes(params.get("e"));
     } catch {
         el.seasonSelect.innerHTML = `<option>Error</option>`;
+        return false;
     }
 }
 
@@ -391,18 +473,30 @@ async function loadEpisodes(defaultEp) {
     if (!season) return false;
     state.episodeController?.abort();
     const controller = state.episodeController = new AbortController();
-    el.episodeSelect.innerHTML = `<option>${T.loading}</option>`;
+    el.episodeSelect.innerHTML = `<option value="">${T.loading}</option>`;
+    el.retryEpisodes.hidden = true;
+    updateNextEpisodeButton();
     try {
         const resp = await fetch(`/api/tmdb/tv/${TMDB_ID}/season/${season}?lang=${encodeURIComponent(TMDB_LANG)}`, {signal: controller.signal});
+        if (!resp.ok) throw new Error('Episode list unavailable');
         const data = await resp.json();
         if (controller.signal.aborted) return false;
         el.episodeSelect.innerHTML = (data.episodes || []).map(ep =>
             `<option value="${ep.episode_number}">${T.episodeLabel(ep.episode_number, escH(ep.name || T.untitled))}</option>`
         ).join("");
+        if (!el.episodeSelect.options.length) {
+            renderSourceChoices([], T.noEpisodes);
+            return false;
+        }
         if (defaultEp && Array.from(el.episodeSelect.options).some(option => option.value === defaultEp)) el.episodeSelect.value = defaultEp;
+        updateNextEpisodeButton();
         return true;
     } catch {
-        if (!controller.signal.aborted) el.episodeSelect.innerHTML = `<option>Error</option>`;
+        if (!controller.signal.aborted) {
+            el.episodeSelect.replaceChildren(new Option(T.noEpisodes, ""));
+            renderSourceChoices([], T.episodeError);
+            el.retryEpisodes.hidden = false;
+        }
         return false;
     }
 }
@@ -415,10 +509,9 @@ async function autoLoadStreams() {
     const ctrl = new AbortController();
     state.streamController = ctrl;
 
-    state.streams = [];
+    renderSourceChoices([], T.searchingSources);
     updateDeviceDownloadButton();
     state.streamsLoading = true;
-    el.sourceSelect.innerHTML = `<option>${T.searchingSources}</option>`;
     el.detailStatus.textContent = T.searchingSources;
 
     const params = new URLSearchParams({ type: MTYPE });
@@ -434,11 +527,7 @@ async function autoLoadStreams() {
     }
 
     const publishSources = (sources) => {
-        const selectedUrl = state.streams[Number(el.sourceSelect.value || 0)]?.url;
-        state.streams = sources;
-        el.sourceSelect.innerHTML = sources.map((source, index) => `<option value="${index}">${escH(buildSourceLabel(source))}</option>`).join("");
-        const selectedIndex = sources.findIndex(source => source.url === selectedUrl);
-        if (selectedIndex >= 0) el.sourceSelect.value = String(selectedIndex);
+        renderSourceChoices(sources);
         updateDeviceDownloadButton();
         el.detailStatus.textContent = T.sourcesFound(sources.length);
         if (state._playPending) {
@@ -489,7 +578,7 @@ async function autoLoadStreams() {
         const settled = await Promise.race([Promise.all([firstParty, external]), aborted]);
         if (!ctrl.signal.aborted && settled?.[1] && !state.streams.length) {
             el.detailStatus.textContent = T.noSources;
-            el.sourceSelect.innerHTML = `<option>${T.noSources}</option>`;
+            renderSourceChoices([], T.noSources);
         }
     } finally {
         clearTimeout(tid);
@@ -498,7 +587,7 @@ async function autoLoadStreams() {
             state.streamsLoading = false;
             if (!state.streams.length && el.detailStatus.textContent !== T.noSources) {
                 el.detailStatus.textContent = T.resolverError;
-                el.sourceSelect.innerHTML = `<option>${T.resolverError}</option>`;
+                renderSourceChoices([], T.resolverError);
             }
         }
     }
@@ -546,12 +635,52 @@ async function findLocalSource(signal) {
     }
 }
 
+function renderSourceChoices(sources, message = "") {
+    const selectedUrl = state.streams[Number(el.sourceSelect.value || 0)]?.url;
+    const focusedChoice = document.activeElement?.closest("#source-list [data-source-index]");
+    const focusedUrl = state.streams[Number(focusedChoice?.dataset.sourceIndex)]?.url;
+    const scrollTop = el.sourceList.scrollTop;
+    state.streams = sources;
+    el.sourceSummary.textContent = message;
+    el.sourceSummary.hidden = !message;
+    el.sourceList.hidden = !sources.length;
+    el.sourceSelect.innerHTML = sources.length
+        ? sources.map((source, index) => `<option value="${index}" data-name="${escH(source.source || "resolver")}" data-quality="${escH(source.quality || "Auto")}" data-detail="${escH(sourceDetails(source))}">${escH(buildSourceLabel(source))}</option>`).join("")
+        : `<option>${escH(message)}</option>`;
+    const selectedIndex = sources.findIndex(source => source.url === selectedUrl);
+    if (selectedIndex >= 0) el.sourceSelect.value = String(selectedIndex);
+    el.sourceList.innerHTML = sources.map((source, index) => {
+        const details = sourceDetails(source);
+        return `<button type="button" class="source-item source-item--selectable" data-source-index="${index}" title="${escH(buildSourceLabel(source))}">
+            <span class="playback-choice__text"><strong>${escH(source.source || "resolver")}</strong>
+                ${details ? `<span class="playback-choice__detail">${escH(details)}</span>` : ""}</span>
+            <span class="playback-choice__tag">${escH(source.quality || "Auto")}</span>
+        </button>`;
+    }).join("");
+    syncSourceSelection();
+    el.sourceList.scrollTop = scrollTop;
+    const focusedIndex = sources.findIndex(source => source.url === focusedUrl);
+    if (focusedIndex >= 0) el.sourceList.children[focusedIndex].focus();
+}
+
+function sourceDetails(source) {
+    if (source.type === "external") return T.newTab;
+    if (source.type !== "torrent") return "";
+    return [source.seeders && T.seeders(source.seeders), source.size_bytes && fmtBytes(source.size_bytes)].filter(Boolean).join(" · ");
+}
+
+function syncSourceSelection() {
+    for (const choice of el.sourceList.children) {
+        choice.setAttribute("aria-pressed", String(choice.dataset.sourceIndex === el.sourceSelect.value));
+    }
+}
+
 function buildSourceLabel(s) {
     const icon = s.type === "local" ? "●" : s.type === "federation" ? "⇄" : s.type === "torrent" ? "🧲" : s.type === "external" ? "🔗" : "🌐";
     const parts = [icon, s.source || "resolver", s.quality || "auto"];
     if (s.type === "torrent" && s.seeders)    parts.push(`👤 ${s.seeders}`);
     if (s.type === "torrent" && s.size_bytes) parts.push(fmtBytes(s.size_bytes));
-    if (s.type === "external") parts.push("(new tab)");
+    if (s.type === "external") parts.push(T.newTab);
     return parts.join(" · ");
 }
 
@@ -559,6 +688,7 @@ function buildSourceLabel(s) {
 /* Playback                                                            */
 /* ------------------------------------------------------------------ */
 async function playCurrentItem() {
+    if (MTYPE === 'tv' && !el.episodeSelect.value) return;
     if (!state.streams.length) {
         if (state.streamsLoading) {
             state._playPending = true;
@@ -574,6 +704,7 @@ async function playCurrentItem() {
 }
 
 function onSourceChange() {
+    syncSourceSelection();
     updateDeviceDownloadButton();
     const src = state.streams[Number(el.sourceSelect.value || 0)];
     if (src) {
@@ -586,7 +717,9 @@ function onSourceChange() {
 
 function updateDeviceDownloadButton() {
     const button = document.getElementById("device-download-button");
-    if (button) button.disabled = !["local", "federation"].includes(state.streams[Number(el.sourceSelect.value || 0)]?.type);
+    if (!button) return;
+    button.disabled = !["local", "federation"].includes(state.streams[Number(el.sourceSelect.value || 0)]?.type);
+    button.title = button.disabled ? T.offlineSourceHint : "";
 }
 
 function saveCurrentToDevice() {
@@ -907,6 +1040,8 @@ function tryNextSource() {
         const next = (current + offset) % state.streams.length;
         if (state.failedSources.has(next)) continue;
         el.sourceSelect.value = String(next);
+        syncSourceSelection();
+        updateDeviceDownloadButton();
         const source = state.streams[next];
         el.detailStatus.textContent = T.sourceFallback(source.source || "source");
         destroyPlayer();
@@ -1436,7 +1571,6 @@ async function toggleFavorite() {
 
 function syncFavBtn() {
     setBtnLabel(el.favoriteBtn, state.isFavorite ? T.removeFav : T.save);
-    el.favoriteBtn.classList.toggle("button--primary", state.isFavorite);
     el.favoriteBtn.setAttribute("aria-pressed", String(state.isFavorite));
 }
 
@@ -1495,11 +1629,13 @@ function attachProgressTracking(video, knownDuration = 0, resumeOffset = 0) {
     };
     video.addEventListener("timeupdate", () => recorder.schedule(sample));
     video.addEventListener("pause", () => recorder.flush());
-    video.addEventListener("ended", () =>
+    video.addEventListener("ended", () => {
         recorder.finish(() => {
             const duration = Number(knownDuration || video.duration || 0);
             return Number.isFinite(duration) && duration > 0 ? [duration, duration, true] : sample();
-        }));
+        });
+        showNextEpisode(video);
+    });
 }
 
 function makeProgressRecorder() {
@@ -1553,8 +1689,10 @@ async function loadSubtitles() {
     state.subtitleController = controller;
     state.remoteSubtitles = [];
     el.subtitleSummary.textContent = T.checkingSubs;
+    el.subtitleSummary.hidden = false;
+    el.subtitleBadge.hidden = true;
+    el.subtitleList.hidden = true;
     el.subtitleList.innerHTML = "";
-    badge(el.subtitleBadge, "neutral", T.checking);
 
     const subLang = state.subtitleLangPref || LANG;
     const params = new URLSearchParams({ tmdb_id: TMDB_ID, media_type: MTYPE, language: subLang });
@@ -1586,28 +1724,36 @@ function renderAvailableSubtitles(searchResult = null) {
         play_url: item.url,
     }));
     const items = [...local, ...(state.remoteSubtitles || [])];
+    el.subtitleList.hidden = !items.length;
+    el.subtitleBadge.hidden = !items.length;
     if (!items.length) {
         el.subtitleList.innerHTML = "";
-        el.subtitleSummary.textContent = searchResult?.message || T.checkingSubs;
-        badge(el.subtitleBadge, searchResult?.error ? "warn" : "neutral",
-            searchResult?.error ? "error" : searchResult?.configured ? T.notIndexed : T.manual);
+        el.subtitleSummary.textContent = searchResult ? searchResult.message || T.noSubtitles : T.checkingSubs;
+        el.subtitleSummary.hidden = false;
         return;
     }
-    const localMessage = local.length
-        ? (LANG === "es" ? "Subtítulos incluidos disponibles en el reproductor." : "Included subtitles are available in the player.")
-        : (searchResult?.message || "");
-    el.subtitleSummary.textContent = localMessage;
+    el.subtitleSummary.textContent = local.length ? "" : searchResult?.message || "";
+    el.subtitleSummary.hidden = !el.subtitleSummary.textContent;
     badge(el.subtitleBadge, "ok", T.tracks(items.length));
-    el.subtitleList.innerHTML = items.map((item, index) => `
-        <button class="source-item source-item--selectable" type="button" data-subtitle-index="${index}" ${item.play_url ? "" : "disabled"}>
-            <span>
+    el.subtitleList.innerHTML = items.map((item, index) => {
+        const details = [item.provider, item.server].filter(Boolean).join(" · ");
+        return `<button class="source-item source-item--selectable" type="button" data-subtitle-index="${index}" title="${escH(details)}" ${item.play_url ? "" : "disabled"}>
+            <span class="playback-choice__text">
                 <strong>${escH(item.language || T.noLang)}</strong>
-                <span class="muted">${escH(item.provider)} · ${escH(item.server)}</span>
+                ${details ? `<span class="playback-choice__detail">${escH(details)}</span>` : ""}
             </span>
-            <span class="badge badge--neutral">${escH(item.type)}</span>
-        </button>`).join("");
+            ${item.type ? `<span class="playback-choice__tag">${escH(item.type)}</span>` : ""}
+        </button>`;
+    }).join("");
     el.subtitleList.querySelectorAll("[data-subtitle-index]").forEach((button) => {
-        button.addEventListener("click", () => void activateSubtitle(items[Number(button.dataset.subtitleIndex)]));
+        button.addEventListener("click", async () => {
+            button.setAttribute("aria-busy", "true");
+            try {
+                await activateSubtitle(items[Number(button.dataset.subtitleIndex)], {notify: false});
+            } finally {
+                button.removeAttribute("aria-busy");
+            }
+        });
     });
     syncSubtitleSelection();
 }
@@ -1636,20 +1782,20 @@ async function maybeAutoActivateSubtitle() {
     }
 }
 
-async function activateSubtitle(item) {
+async function activateSubtitle(item, {notify = true} = {}) {
     if (!item?.play_url) {
         showToast("Subtitles", LANG === "es" ? "Selecciona primero una fuente de vídeo local." : "Select a local or direct video source first.", "warn");
         return;
     }
     const video = el.playerContainer.querySelector("video");
     if (video) {
-        await activateVideoSubtitle(item, video);
+        await activateVideoSubtitle(item, video, notify);
     } else {
-        await activateEmbedSubtitle(item);
+        await activateEmbedSubtitle(item, notify);
     }
 }
 
-async function activateVideoSubtitle(item, video) {
+async function activateVideoSubtitle(item, video, notify = true) {
     state.subtitleController?.abort();
     const controller = state.subtitleController = new AbortController();
     const attempt = state.sourceAttempt;
@@ -1746,8 +1892,7 @@ async function activateVideoSubtitle(item, video) {
             document.addEventListener("keydown", state._videoSubKeyHandler);
         }
 
-        const hint = ` · ${T.subSyncHintVideo}`;
-        showToast("Subtitles", `${item.language || T.noLang} · ${LANG === "es" ? "activados" : "enabled"}${hint}`, "ok");
+        if (notify) showToast("Subtitles", `${item.language || T.noLang} · ${LANG === "es" ? "activados" : "enabled"} · ${T.subSyncHintVideo}`, "ok");
 
         state.activeSubtitleKey = item.play_url;
         updateSubtitleSyncControls();
@@ -1815,13 +1960,13 @@ function initEmbedSubtitleOverlay() {
     }
 }
 
-async function activateEmbedSubtitle(item) {
+async function activateEmbedSubtitle(item, notify = true) {
     const overlay = document.getElementById("subtitle-overlay");
     if (!overlay) {
         showToast("Subtitles", LANG === "es" ? "Selecciona primero una fuente de vídeo." : "Select a video source first.", "warn");
         return;
     }
-    showToast("Subtitles", LANG === "es" ? "Cargando subtitulos…" : "Loading subtitles…", "ok");
+    if (notify) showToast("Subtitles", LANG === "es" ? "Cargando subtítulos…" : "Loading subtitles…", "ok");
     state.subtitleController?.abort();
     const controller = state.subtitleController = new AbortController();
     const attempt = state.sourceAttempt;
@@ -1842,7 +1987,7 @@ async function activateEmbedSubtitle(item) {
         state.activeSubtitleKey = item.play_url;
         updateSubtitleSyncControls();
         syncSubtitleSelection();
-        showToast("Subtitles", `${item.language || T.noLang} · ${LANG === "es" ? "activados" : "enabled"} · ${T.subSyncHint}`, "ok");
+        if (notify) showToast("Subtitles", `${item.language || T.noLang} · ${LANG === "es" ? "activados" : "enabled"} · ${T.subSyncHint}`, "ok");
     } catch (error) {
         if (controller.signal.aborted || attempt !== state.sourceAttempt || !overlay.isConnected) return;
         console.error("embed subtitle activation:", error);

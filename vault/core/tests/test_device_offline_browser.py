@@ -263,6 +263,10 @@ def test_offline_library_search_groups_series_and_preserves_existing_downloads(o
             relative_path: `Example.S01E0${episode}.mp4`, media_type: 'series',
             season_number: 1, episode_number: episode, audio_tracks: [], subtitles: []});
         await SVOffline.save({title: 'Other movie', relative_path: 'Other.mp4', audio_tracks: [], subtitles: []});
+        const episodes = (await SVOffline.list()).filter(item => item.title === 'Example series');
+        await SVOffline.updatePlayback(episodes.find(item => item.episode_number === 2).id, {progress_seconds: 30});
+        await new Promise(resolve => setTimeout(resolve, 10));
+        await SVOffline.updatePlayback(episodes.find(item => item.episode_number === 1).id, {progress_seconds: 15});
     }''')
     context.set_offline(True)
     page.goto(origin + '/assets/offline.html')
@@ -271,6 +275,7 @@ def test_offline_library_search_groups_series_and_preserves_existing_downloads(o
     expect(page.locator('#offline-list .offline-item')).to_have_count(1)
     page.get_by_role('button', name='Details · Example series').click()
     expect(page.locator('#offline-episode-select option')).to_have_count(2)
+    expect(page.locator('#offline-episode-select')).to_have_value('1')
     page.locator('#offline-episode-select').select_option('2')
     expect(page.locator('#offline-player-meta')).to_contain_text('S01E02')
     # Opening a detail screen must not start playback or contact a provider.

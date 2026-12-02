@@ -426,25 +426,31 @@
         const audioWrap = $("#sv-audio-wrap"), audioBtn = $("#sv-audio-btn"), audioMenu = $("#sv-audio-menu");
         const subWrap = $("#sv-sub-wrap"), subBtn = $("#sv-sub-btn"), subMenu = $("#sv-sub-menu");
         const subTracks = document.createElement('div');
+        subTracks.className = 'sv-menu__choices';
         const subTiming = createSubtitleSyncControls(() => video._svSubtitleSync, {spanish});
         subMenu.append(subTracks, subTiming.element);
-        function positionSubtitleMenu() {
-            if (!subMenu.classList.contains('sv-menu--open')) return;
-            subMenu.style.right = '0px';
-            const bounds = container.getBoundingClientRect(), menuBounds = subMenu.getBoundingClientRect();
-            // Wrapped mobile controls can put this button on the left edge.
-            // Keep the wider synchronization panel inside the video viewport.
-            const left = Math.max(0, bounds.left + 8 - menuBounds.left);
-            const right = Math.max(0, menuBounds.right - bounds.right + 8);
-            subMenu.style.right = `${right - left}px`;
+        function positionMenu(menu) {
+            if (!menu?.classList.contains('sv-menu--open')) return;
+            const bounds = container.getBoundingClientRect();
+            const anchor = menu.parentElement.getBoundingClientRect();
+            const availableHeight = Math.max(44, anchor.top - bounds.top - 16);
+            menu.style.setProperty('--sv-menu-width', `${bounds.width - 16}px`);
+            menu.style.setProperty('--sv-menu-height', `${availableHeight}px`);
+            menu.classList.toggle('sv-menu--short', availableHeight < 210);
+            const edge = Math.min(anchor.right, bounds.right - 8);
+            const right = Math.max(bounds.left + 8 + menu.offsetWidth, edge);
+            menu.style.right = `${anchor.right - right}px`;
         }
-        listen(window, 'resize', positionSubtitleMenu);
-        listen(window, 'orientationchange', positionSubtitleMenu);
+        const repositionMenu = () => positionMenu(ui.querySelector('.sv-menu--open'));
+        listen(window, 'resize', repositionMenu);
+        listen(window, 'orientationchange', repositionMenu);
+        listen(document, 'fullscreenchange', repositionMenu);
+        listen(document, 'webkitfullscreenchange', repositionMenu);
         listen(video, 'sv-subtitle-sync', () => {
             const wasHidden = subTiming.element.hidden;
             subTiming.update();
-            positionSubtitleMenu();
-            if (wasHidden && !subTiming.element.hidden && subMenu.classList.contains('sv-menu--open')) {
+            positionMenu(subMenu);
+            if (wasHidden && !subTiming.element.hidden && subMenu.matches('.sv-menu--open.sv-menu--short')) {
                 subTiming.element.scrollIntoView({block: 'nearest'});
             }
         });
@@ -471,8 +477,8 @@
                     menu.hidden = false;
                     menu.classList.add("sv-menu--open");
                     button.setAttribute("aria-expanded", "true");
-                    if (menu === subMenu) positionSubtitleMenu();
-                    menu.querySelector("button")?.focus();
+                    positionMenu(menu);
+                    (menu.querySelector('button.active:not(:disabled)') || menu.querySelector('button:not(:disabled)'))?.focus();
                 }
                 showControls();
             };
@@ -511,7 +517,10 @@
             if (active.matches("input")) return;
             if (key.startsWith("arrow") && active.matches("button")) {
                 const menu = active.closest(".sv-menu");
-                const items = Array.from((menu || ui).querySelectorAll("button, input")).filter(item =>
+                const controls = [...(menu || ui).querySelectorAll("button, input")];
+                const nextEpisode = !menu && container.querySelector('[data-next-episode]');
+                if (nextEpisode) controls.push(nextEpisode);
+                const items = controls.filter(item =>
                     !item.disabled && !item.closest("[hidden]") && getComputedStyle(item).visibility !== "hidden");
                 const index = items.indexOf(active), direction = ["arrowright", "arrowdown"].includes(key) ? 1 : -1;
                 const next = items[index + direction];
@@ -537,10 +546,31 @@
         // Window capture precedes shared shell Back handling; only player focus is owned.
         listen(window, "keydown", handleKey, true);
 
-        function menuItem(menu, text, selected, action, keepOpen = false) {
+        function menuItem(menu, text, selected, action, {keepOpen = false, detail, tag, disabled = false, title} = {}) {
             const button = document.createElement("button");
             button.type = "button";
             button.textContent = text;
+            if (detail || tag) {
+                button.classList.add('sv-menu__item');
+                const description = document.createElement('span');
+                const name = document.createElement('strong');
+                name.textContent = text;
+                description.append(name);
+                if (detail) {
+                    const meta = document.createElement('small');
+                    meta.textContent = detail;
+                    description.append(meta);
+                }
+                button.replaceChildren(description);
+                if (tag) {
+                    const badge = document.createElement('span');
+                    badge.className = 'sv-menu__tag';
+                    badge.textContent = tag;
+                    button.append(badge);
+                }
+            }
+            button.disabled = disabled;
+            if (title) button.title = title;
             button.classList.toggle("active", selected);
             button.setAttribute("aria-pressed", String(selected));
             button.onclick = () => { action(); if (!destroyed && !keepOpen) closeAllMenus(true); };
@@ -552,10 +582,11 @@
                 (id === "audio-select" && document.getElementById("audio-wrapper")?.style.display === "none");
             menu.replaceChildren();
             if (wrapper.hidden) return;
-            Array.from(select.options).forEach(option => menuItem(menu, option.textContent, option.selected, () => {
+            Array.from(select.options).forEach(option => menuItem(menu, option.dataset.name || option.textContent, option.selected, () => {
                 select.value = option.value;
                 select.dispatchEvent(new Event("change"));
-            }));
+            }, {detail: option.dataset.detail, tag: option.dataset.quality, title: option.dataset.name ? option.textContent : ''}));
+            positionMenu(menu);
         }
         function syncSources() { syncSelect("source-select", sourceWrap, sourceMenu, 1); }
         function syncAudio() { syncSelect("audio-select", audioWrap, audioMenu, 2); }
@@ -571,13 +602,20 @@
         function syncSubtitles() {
             const buttons = Array.from(document.querySelectorAll("#subtitle-list .source-item"));
             const focused = Array.from(subTracks.children).indexOf(document.activeElement);
+            const scrollTop = subTracks.scrollTop;
             subWrap.hidden = !buttons.length;
             subTracks.replaceChildren();
             subTiming.update();
             if (!buttons.length) return;
             menuItem(subTracks, labels.off, !buttons.some(button => button.classList.contains("source-item--active")), () => window.SVStopSubtitles?.());
-            buttons.forEach(button => menuItem(subTracks, button.textContent.trim(), button.classList.contains("source-item--active"), () => button.click(), true));
-            positionSubtitleMenu();
+            buttons.forEach(button => menuItem(subTracks, button.querySelector('strong')?.textContent || button.textContent.trim(),
+                button.classList.contains("source-item--active"), () => button.click(), {
+                    keepOpen: true, disabled: button.disabled, title: button.title,
+                    detail: button.querySelector('.playback-choice__detail')?.textContent,
+                    tag: button.querySelector('.playback-choice__tag')?.textContent,
+                }));
+            positionMenu(subMenu);
+            subTracks.scrollTop = scrollTop;
             if (focused >= 0 && subMenu.classList.contains('sv-menu--open')) subTracks.children[focused]?.focus({preventScroll: true});
         }
         const observer = new MutationObserver(records => {
