@@ -41,15 +41,16 @@ from services.download_service import DownloadService
 from services.video_encoding import HDR_TRANSFERS, LIVE_DOWNSCALE, SDR_COLOR_ARGS, hardware_h264, sdr_tonemap_filter
 from services.torrent_service import torrent_service
 from services.download_client import downloader_client
+from services.download_identity import DownloadIdentity
 from services.download_limits import stop_process
-from services.download_queue import TERMINAL
+from services.download_queue import TERMINAL, completed_movie_download_title
 from services.streaming_response import ClosingStreamingResponse
 from services.storage_policy import get_global_download_quota_gb, get_path_size_bytes, invalidate_path_size
 from services.storage_policy import ensure_download_space
 from services.storage_maintenance import PlaybackFileResponse, protect_cache, reserve_cache_space, touch_cache
 from services.storage_reservations import reserve_space_async
 from services.media_index import get_index
-from services.media_identity import choose_tmdb_candidate, library_series_key, normalized_title
+from services.media_identity import choose_tmdb_candidate, library_series_key, normalized_title, release_year
 from services.tmdb_service import tmdb_service
 from services.subtitle_sync import SAMPLE_SECONDS, analyse_silences, estimate_delay, subtitle_intervals
 from services.media_response import media_file_response
@@ -260,6 +261,7 @@ class YtDlpRequest(BaseModel):
     quality: Optional[str] = "best"
     type: Optional[str] = "video"
     priority: int = Field(0, ge=-1, le=1)
+    media: DownloadIdentity | None = None
 
 
 class TorrentRequest(BaseModel):
@@ -269,6 +271,7 @@ class TorrentRequest(BaseModel):
     file_idx: Optional[int] = Field(None, ge=0)
     size_bytes: Optional[int] = Field(None, ge=0)
     priority: int = Field(0, ge=-1, le=1)
+    media: DownloadIdentity | None = None
 
 
 # ------------------------------------------------------------------ #
@@ -281,6 +284,7 @@ class EmbedDownloadRequest(BaseModel):
     quality: str = "best"
     referer: Optional[str] = None
     priority: int = Field(0, ge=-1, le=1)
+    media: DownloadIdentity | None = None
 
 
 @router.post("/start-from-embed")
@@ -308,6 +312,7 @@ async def start_embed_download(req: EmbedDownloadRequest, user=Depends(get_downl
             quality=req.quality,
             extra_headers=headers if headers else None,
             priority=req.priority,
+            media=req.media,
         )
     except Exception as e:
         raise HTTPException(500, f"Error iniciando descarga: {e}")
@@ -321,7 +326,7 @@ async def start_yt_dlp_download(req: YtDlpRequest, user=Depends(get_download_aut
         if not request_key:
             await _check_download_quota()
         return await downloader_client.start_yt_dlp(req.url, req.title, req.quality, priority=req.priority,
-                                                    request_key=request_key)
+                                                    request_key=request_key, media=req.media)
     except HTTPException:
         raise
     except ValueError as e:
@@ -346,6 +351,7 @@ async def start_torrent_download(req: TorrentRequest, user=Depends(get_download_
             size_bytes=req.size_bytes,
             priority=req.priority,
             request_key=request_key,
+            media=req.media,
         )
     except RuntimeError as e:
         raise HTTPException(503, str(e))
@@ -818,26 +824,59 @@ async def downloaded_movie_metadata(path: str = Query(min_length=1, max_length=2
 
     def identify():
         if entry.get("tmdb_id"):
-            return tmdb_service.get_movie_details(entry["tmdb_id"], lang) or {}
+            return tmdb_service.get_movie_details(entry["tmdb_id"], lang) or {
+                "id": entry["tmdb_id"], "title": entry["title"], "original_title": entry.get("original_title"),
+                "release_date": str(entry.get("year") or ""), "poster_path": entry.get("poster_path"),
+            }
         match = tmdb_service.find_movie_by_imdb(entry.get("imdb_id"), lang)
         if match:
             return tmdb_service.get_movie_details(match["id"], lang) or match
-        title, year = entry["title"], entry.get("year")
-        if entry.get("identification_status") == "review" or not normalized_title(title):
+        year = entry.get("year")
+        try:
+            original_request = None if entry.get("origin") == "federation" else completed_movie_download_title(
+                settings.DOWNLOADS_ROOT, entry["relative_path"])
+        except (OSError, sqlite3.Error):
+            original_request = None
+        if original_request and entry.get("identification_status") != "manual":
+            match = _lookup_download_movie(original_request, year, lang, exact=True)
+            if match:
+                try:
+                    media = DownloadIdentity(
+                        tmdb_id=match["id"], media_type="movie", title=match.get("title") or original_request,
+                        original_title=match.get("original_title"), poster_path=match.get("poster_path"),
+                        imdb_id=match.get("imdb_id"), year=release_year(match.get("release_date")) or year,
+                    )
+                    get_index(settings.DOWNLOADS_ROOT).record_download_media(
+                        [entry["relative_path"]], media, expected=(entry["size_bytes"], entry["modified_at"]),
+                    )
+                except (OSError, sqlite3.Error, ValueError):
+                    logger.debug("Could not retain legacy download metadata")
+                return match
+        if entry.get("identification_status") == "review":
             return {}
-        # Compare homonyms together and allow the calendar year to differ
-        # between a release's filename and TMDB's first listed release date.
-        candidates = tmdb_service.search_movie(title, language=lang)
-        match = choose_tmdb_candidate(candidates, title, year)
-        if not match:
-            alternate = "en-US" if lang.lower().startswith("es") else "es-ES"
-            candidates = [*candidates, *tmdb_service.search_movie(title, language=alternate)]
-            match = choose_tmdb_candidate(candidates, title, year)
-        if not match:
-            return {}
-        return tmdb_service.get_movie_details(match["id"], lang) or match
+        return _lookup_download_movie(entry["title"], year, lang) or {}
 
     return await asyncio.to_thread(identify)
+
+
+def _lookup_download_movie(title, year, language, *, exact=False):
+    title_key = normalized_title(title)
+    if not title_key:
+        return None
+
+    def candidates(lang):
+        items = tmdb_service.search_movie(title, language=lang)
+        if exact:
+            items = [item for item in items if any(normalized_title(item.get(field)) == title_key
+                                                  for field in ("title", "original_title"))]
+        return items
+
+    results = candidates(language)
+    match = choose_tmdb_candidate(results, title, year)
+    if not match:
+        alternate = "en-US" if language.lower().startswith("es") else "es-ES"
+        match = choose_tmdb_candidate([*results, *candidates(alternate)], title, year)
+    return (tmdb_service.get_movie_details(match["id"], language) or match) if match else None
 
 
 def _remux_cache_path(media_path: Path, audio_map: str, *, hevc: bool = False, hdr: bool = False) -> Path:

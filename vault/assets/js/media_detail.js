@@ -1590,6 +1590,26 @@ function renderTorrentOptions(torrents) {
     });
 }
 
+function downloadIdentity() {
+    const id = Number(TMDB_ID);
+    const title = state.item?.title || state.item?.name;
+    if (!Number.isSafeInteger(id) || id < 1 || !title?.trim()) return null;
+    const item = state.item;
+    const media = {tmdb_id: id, media_type: MTYPE, title: title.trim().slice(0, 255)};
+    const original = item.original_title || item.original_name;
+    if (original) media.original_title = original.slice(0, 255);
+    const year = Number((item.release_date || item.first_air_date || "").slice(0, 4));
+    if (year >= 1888 && year <= 2200) media.year = year;
+    if (/^tt[0-9]{7,12}$/.test(item.imdb_id || "")) media.imdb_id = item.imdb_id;
+    if (/^\/[A-Za-z0-9_-]+\.(jpg|jpeg|png|webp)$/.test(item.poster_path || "")) media.poster_path = item.poster_path;
+    if (MTYPE === "tv") {
+        if (!el.episodeSelect.value) return null;
+        media.season = Number(el.seasonSelect.value);
+        media.episode = Number(el.episodeSelect.value);
+    }
+    return media;
+}
+
 async function queueDownload(src) {
     if (state.downloadSubmitting) return;
     state.downloadSubmitting = true;
@@ -1626,6 +1646,8 @@ async function queueDownload(src) {
             body     = { url, title, quality: "best", type: MTYPE };
         }
 
+        const media = downloadIdentity();
+        if (media) body.media = media;
         const resp = await fetch(endpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json" },

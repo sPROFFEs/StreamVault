@@ -22,6 +22,8 @@ RECONCILE_SECONDS = 60
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS index_state (id INTEGER PRIMARY KEY CHECK (id = 1), scanned_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS identification_overrides (path TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS download_identities (path TEXT PRIMARY KEY, size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entries (
     path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, ctime INTEGER NOT NULL,
     title_key TEXT NOT NULL, original_key TEXT NOT NULL, localized_key TEXT NOT NULL, search_name TEXT NOT NULL,
@@ -102,13 +104,16 @@ class LibraryIndex:
         return path.as_posix(), info, status
 
     @staticmethod
-    def _entry(relative, stat, status, override):
+    def _entry(relative, stat, status, override, download=None):
         from services.media_library import identify_video
 
         name = Path(relative).name
         result = identify_video(name, relative)
+        if download and not override:
+            result.update(download, identification_status="download", identification_confidence=1.0)
         if override:
             result.update(override, identification_status="manual", identification_confidence=1.0)
+        if download or override:
             episodes = valid_episodes(result.get("episode_numbers"), result["media_type"])
             result.update(episode_number=episodes[0] if episodes else None, episode_numbers=episodes)
         state = status or result["identification_status"]
@@ -117,7 +122,7 @@ class LibraryIndex:
         return result, state
 
     def _upsert(self, db, relative, stat, status, override):
-        item, state = self._entry(relative, stat, status, override)
+        item, state = self._entry(relative, stat, status, override, self._download_identity(db, relative, stat))
         name, title, kind = item["name"], item["title"], item["media_type"]
         group = ("series:" + library_series_key(item)) if kind == "series" else ("movie:" + relative)
         db.execute("""
@@ -134,6 +139,35 @@ class LibraryIndex:
               normalized_title(item.get("original_title")), normalized_title(item.get("localized_title")),
               name.casefold(), title.casefold(), group, kind, state, item.get("tmdb_id"), json.dumps(item)))
         return item
+
+    @staticmethod
+    def _download_identity(db, path, stat):
+        row = db.execute("SELECT data FROM download_identities WHERE path=? AND size=? AND mtime=?",
+                         (path, stat.st_size, stat.st_mtime_ns)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def record_download_media(self, paths, media, *, expected=None):
+        """Store the catalog identity before exposing verified files to readers."""
+        with self.writer(), self.connect() as db:
+            files = {}
+            entries = []
+            for path in dict.fromkeys(paths):
+                relative, stat, status = self._file(path)
+                if stat is None:
+                    continue
+                entry, _ = self._entry(relative, stat, status, None)
+                entries.append(entry)
+                files[relative] = (stat, status, entry)
+            for relative, identity in media.files(entries):
+                stat, status, parsed = files[relative]
+                override = db.execute("SELECT data FROM identification_overrides WHERE path=?", (relative,)).fetchone()
+                if expected is not None and (expected != (stat.st_size, stat.st_mtime) or override or
+                                             parsed.get("tmdb_id") or self._download_identity(db, relative, stat)):
+                    continue
+                db.execute("INSERT OR REPLACE INTO download_identities VALUES (?, ?, ?, ?)",
+                           (relative, stat.st_size, stat.st_mtime_ns, json.dumps(identity)))
+                if status != "incomplete":
+                    self._upsert(db, relative, stat, status, json.loads(override[0]) if override else None)
 
     def reconcile(self, *, force=True):
         from services.media_library import iter_library_entries
@@ -155,6 +189,7 @@ class LibraryIndex:
             for args in changed:
                 self._upsert(db, *args)
             db.executemany("DELETE FROM entries WHERE path=?", ((path,) for path in known))
+            db.executemany("DELETE FROM download_identities WHERE path=?", ((path,) for path in known))
             db.execute("INSERT OR REPLACE INTO index_state(id,scanned_at) VALUES (1,?)", (time.time(),))
 
     def sync_paths(self, paths):
@@ -163,6 +198,7 @@ class LibraryIndex:
                 relative, stat, status = self._file(path)
                 if stat is None:
                     db.execute("DELETE FROM entries WHERE path=?", (relative,))
+                    db.execute("DELETE FROM download_identities WHERE path=?", (relative,))
                     continue
                 row = db.execute("SELECT data FROM identification_overrides WHERE path=?", (relative,)).fetchone()
                 self._upsert(db, relative, stat, status, json.loads(row[0]) if row else None)
@@ -190,7 +226,8 @@ class LibraryIndex:
             raise FileNotFoundError("Completed video not found")
         with self.connect() as db:
             row = db.execute("SELECT data FROM identification_overrides WHERE path=?", (relative,)).fetchone()
-            return self._entry(relative, stat, status, json.loads(row[0]) if row else None)[0]
+            return self._entry(relative, stat, status, json.loads(row[0]) if row else None,
+                               self._download_identity(db, relative, stat))[0]
 
     def all(self):
         self.ensure_initialized()
@@ -217,7 +254,7 @@ class LibraryIndex:
         matching_paths = " UNION ".join(queries)
         with self.connect() as db:
             return [json.loads(row[0]) for row in db.execute(
-                f"SELECT data FROM entries WHERE path IN ({matching_paths}) AND status IN ('parsed','manual')"
+                f"SELECT data FROM entries WHERE path IN ({matching_paths}) AND status IN ('parsed','manual','download')"
                 " ORDER BY mtime DESC,path DESC", values)]
 
     def page(self, query, kind, sort, page, page_size, job_id=None):
@@ -309,7 +346,7 @@ def local_tmdb_metadata(tmdb_id, media_type, language, season=None):
     date = str(item["year"]) if item.get("year") else None
     if kind == "movie":
         return {"id": tmdb_id, "title": title, "original_title": original, "release_date": date,
-                "imdb_id": item.get("imdb_id")}
+                "imdb_id": item.get("imdb_id"), "poster_path": item.get("poster_path")}
     seasons = {}
     for entry in entries:
         number = entry.get("season_number")
@@ -323,7 +360,7 @@ def local_tmdb_metadata(tmdb_id, media_type, language, season=None):
             {"episode_number": number, "name": f"{label} {number}"} for number in sorted(seasons[season])
         ]}
     return {"id": tmdb_id, "name": title, "original_name": original, "first_air_date": date,
-            "imdb_id": item.get("imdb_id"), "seasons": [
+            "imdb_id": item.get("imdb_id"), "poster_path": item.get("poster_path"), "seasons": [
                 {"season_number": number, "episode_count": len(episodes)}
                 for number, episodes in sorted(seasons.items())
             ]}

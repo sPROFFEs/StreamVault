@@ -289,6 +289,9 @@ def _build_catalog():
                   "year": entry.get("year"), "season_number": entry.get("season_number"),
                   "episode_number": entry.get("episode_number"), "size_bytes": entry["size_bytes"],
                   **metadata.get(str(path), {})}
+        if entry.get("tmdb_id"):
+            poster = entry.get("poster_path") or (record.get("poster_path") if record.get("tmdb_id") == entry["tmdb_id"] else None)
+            record.update(tmdb_id=entry["tmdb_id"], title=entry["title"], poster_path=poster)
         records.append((record, entry["relative_path"]))
     return sorted(records, key=lambda item: item[0]["id"])
 

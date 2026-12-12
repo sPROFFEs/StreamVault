@@ -60,6 +60,30 @@ def test_downloaded_movie_metadata_can_use_an_explicit_imdb_id(client, tmp_path,
     assert find.call_args.args[1]["external_source"] == "imdb_id"
 
 
+def test_legacy_movie_can_recover_tmdb_identity_from_the_original_download_title(client, tmp_path, monkeypatch):
+    from services.download_queue import JobStore, TransferJob
+    from services.media_index import get_index
+    from services.tmdb_service import tmdb_service
+
+    job = TransferJob(tmp_path, "The Original Title", 0)
+    folder = Path(job.download_dir)
+    folder.mkdir()
+    file = folder / "0001.mkv"
+    file.write_bytes(b"fixture")
+    store = JobStore(tmp_path)
+    store.add("torrent", job, None, "legacy-source", None)
+    job.local_paths, job.status = [str(file)], "completed"
+    store.save(job)
+    result = {"id": 13, "title": "The Original Title", "poster_path": "/movie.jpg"}
+    monkeypatch.setattr(tmdb_service, "search_movie", Mock(return_value=[result]))
+    monkeypatch.setattr(tmdb_service, "get_movie_details", Mock(return_value=result))
+    relative = f"{job.id}/{file.name}"
+    response = client.get("/api/downloads/files/catalog-metadata", params={"path": relative})
+    assert response.json() == result
+    assert get_index(tmp_path).describe(relative)["tmdb_id"] == 13
+    assert client.get("/api/downloads/library").json()["movies"][0]["poster_path"] == "/movie.jpg"
+
+
 def test_downloaded_movie_detail_without_a_tmdb_id(regression_client, tmp_path, monkeypatch):
     import auth
 

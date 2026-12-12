@@ -23,7 +23,7 @@ from config import settings
 from services.download_limits import download_slots, download_rate_per_job, stop_process
 from services.download_queue import (
     ACTIVE, PersistentTransfers, TransferError, TransferJob, downloaded_videos, prepare_directory,
-    restore_job_fields, source_fingerprint, verified_paths,
+    restore_job_fields, transfer_fingerprint, verified_paths,
 )
 from services.storage_policy import ensure_download_space
 from services.storage_reservations import download_window, reserve_space_async
@@ -114,26 +114,27 @@ class TorrentService(PersistentTransfers):
         return download_slots
 
     @staticmethod
-    def _fingerprint(magnet, info_hash, file_idx):
-        return source_fingerprint(_source_hash(magnet, info_hash) or magnet, file_idx)
+    def _fingerprint(magnet, info_hash, file_idx, media=None):
+        return transfer_fingerprint(media, _source_hash(magnet, info_hash) or magnet, file_idx)
 
     def start_torrent_download(self, title, magnet, info_hash=None, file_idx=None, size_bytes=None,
-                               priority=0, request_key=None):
+                               priority=0, request_key=None, media=None):
         if not _aria2c_available():
             raise RuntimeError("aria2c no está instalado en el sistema")
         job = TorrentJob(title, magnet, info_hash, file_idx, size_bytes, priority)
+        job.media = media
         payload = {"magnet": magnet, "info_hash": info_hash, "file_idx": file_idx, "size_bytes": size_bytes}
-        return self._enqueue(job, payload, self._fingerprint(magnet, info_hash, file_idx), request_key)
+        return self._enqueue(job, payload, self._fingerprint(magnet, info_hash, file_idx, media), request_key)
 
     def _restore_job(self, row):
         view = json.loads(row["view"])
         payload = json.loads(row["payload"]) if row["payload"] else {"magnet": ""}
         return restore_job_fields(TorrentJob(view["title"], **payload), row, ("seeders", "peers"))
 
-    def find_active_duplicate(self, magnet, info_hash=None, file_idx=None):
-        fingerprint = self._fingerprint(magnet, info_hash, file_idx)
+    def find_active_duplicate(self, magnet, info_hash=None, file_idx=None, media=None):
+        fingerprint = self._fingerprint(magnet, info_hash, file_idx, media)
         for job in self._jobs.values():
-            if job.status in ACTIVE and self._fingerprint(job.magnet, job.info_hash, job.file_idx) == fingerprint:
+            if job.status in ACTIVE and self._fingerprint(job.magnet, job.info_hash, job.file_idx, job.media) == fingerprint:
                 return job.id
         return None
 

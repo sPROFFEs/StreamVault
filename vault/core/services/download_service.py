@@ -11,7 +11,7 @@ from config import settings
 from services.download_limits import download_slots, download_rate_per_job, stop_process, stop_process_group
 from services.download_queue import (
     PARTIAL_GUARD, PersistentTransfers, TransferError, TransferJob, downloaded_videos, prepare_directory,
-    restore_job_fields, source_fingerprint, verified_paths,
+    restore_job_fields, transfer_fingerprint, verified_paths,
 )
 from services.storage_policy import ensure_download_space, get_path_size_bytes
 from services.storage_reservations import download_window, reserve_space_async
@@ -36,14 +36,15 @@ class DownloadService(PersistentTransfers):
         return download_slots
 
     def start_download(self, url, title, quality="best", extra_headers=None, quota_checked=False,
-                       priority=0, request_key=None):
+                       priority=0, request_key=None, media=None):
         if not quota_checked:
             ensure_download_space(DOWNLOADS_DIR)
         job = DownloadJob(url, title, quality, extra_headers, priority)
+        job.media = media
         # Header-bearing embed URLs can depend on expiring cookies. Keep those
         # request secrets in the live worker only.
         payload = None if extra_headers else {"url": url, "quality": quality}
-        fingerprint = source_fingerprint(url, quality, extra_headers or {})
+        fingerprint = transfer_fingerprint(media, url, quality, extra_headers or {})
         return self._enqueue(job, payload, fingerprint, request_key)
 
     def _restore_job(self, row):

@@ -15,6 +15,7 @@ import time
 from uuid import uuid4
 
 from config import settings
+from services.download_identity import DownloadIdentity
 from services.media_library import INCOMPLETE_MARKER, VIDEO_EXTENSIONS, sync_library_paths
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,7 @@ class TransferJob:
         self.id = str(uuid4())
         self.download_dir = str(Path(root).resolve() / self.id)
         self.title, self.priority = title, priority
+        self.media = None
         self.status = "pending"
         self.attempts = 0
         self.progress = 0.0
@@ -76,11 +78,16 @@ class TransferJob:
             "eta_seconds": self.eta_seconds, "size_bytes": self.size_bytes,
             "downloaded_bytes": self.downloaded_bytes, "local_paths": self.local_paths,
             "local_path": self.local_path, "error": self.error_msg, "created_at": self.created_at.isoformat(),
+            **({"media": self.media.model_dump(exclude_none=True)} if self.media else {}),
         }
 
 
 def source_fingerprint(*parts):
     return sha256(json.dumps(parts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def transfer_fingerprint(media, *parts):
+    return source_fingerprint(*parts, media.key()) if media else source_fingerprint(*parts)
 
 
 class JobStore:
@@ -199,6 +206,27 @@ def public_job(row):
     return view
 
 
+def completed_movie_download_title(root, relative_path):
+    """Recover the submitted title for a legacy, single-file completed job."""
+    relative = Path(relative_path)
+    if relative.is_absolute() or ".." in relative.parts or len(relative.parts) < 2:
+        return None
+    job_id = relative.parts[0]
+    if not _JOB_ID.fullmatch(job_id):
+        return None
+    store = JobStore(root)
+    if not store.path.is_file():
+        return None
+    row = store.get(job_id)
+    if not row or row["status"] != "completed":
+        return None
+    view = public_job(row)
+    paths = view.get("local_paths", [])
+    if view.get("media") or len(paths) != 1 or Path(paths[0]) != store.root / relative:
+        return None
+    return view.get("title")
+
+
 def restore_job_fields(job, row, fields):
     view = public_job(row)
     job.id = row["id"]
@@ -208,6 +236,7 @@ def restore_job_fields(job, row, fields):
             setattr(job, "error_msg" if name == "error" else name, view[name])
     job.priority, job.attempts = row["priority"], row["attempts"]
     job.created_at = datetime.fromisoformat(view["created_at"])
+    job.media = DownloadIdentity.model_validate(view["media"]) if view.get("media") else None
     return job
 
 
@@ -272,6 +301,10 @@ def publish(job, root, verified):
                 or not path.is_file() or stat.st_size != size or stat.st_mtime_ns != modified):
             raise TransferError("A verified file changed before publication")
         paths.append(str(path))
+    if job.media:
+        from services.media_index import get_index
+
+        get_index(root).record_download_media(paths, job.media)
     (directory / PARTIAL_GUARD).unlink(missing_ok=True)
     (directory / INCOMPLETE_MARKER).unlink(missing_ok=True)
     sync_library_paths(root, paths)

@@ -11,6 +11,7 @@ except ImportError:
     httpx = None
 
 from config import settings
+from services.download_identity import DownloadIdentity
 from services.download_service import DownloadService
 from services.media_library import sync_completed_job
 from services.torrent_service import torrent_service
@@ -42,6 +43,7 @@ class DownloaderClient:
         extra_headers: Optional[Dict[str, str]] = None,
         priority: int = 0,
         request_key: str | None = None,
+        media: DownloadIdentity | None = None,
     ) -> dict:
         if self.is_remote:
             async with httpx.AsyncClient(timeout=30) as client:
@@ -54,6 +56,7 @@ class DownloaderClient:
                         "extra_headers": extra_headers,
                         "priority": priority,
                         "request_key": request_key,
+                        "media": media.model_dump(exclude_none=True) if media else None,
                     },
                 )
                 if not resp.is_success:
@@ -63,7 +66,7 @@ class DownloaderClient:
         service = self.local_download_service
         job_id = service.start_download(
             url, title, quality, extra_headers=extra_headers, quota_checked=True,
-            priority=priority, request_key=request_key,
+            priority=priority, request_key=request_key, media=media,
         )
         return {"success": True, "job_id": job_id, "type": "yt-dlp"}
 
@@ -76,6 +79,7 @@ class DownloaderClient:
         size_bytes: Optional[int] = None,
         priority: int = 0,
         request_key: str | None = None,
+        media: DownloadIdentity | None = None,
     ) -> dict:
         if self.is_remote:
             async with httpx.AsyncClient(timeout=30) as client:
@@ -89,6 +93,7 @@ class DownloaderClient:
                         "size_bytes": size_bytes,
                         "priority": priority,
                         "request_key": request_key,
+                        "media": media.model_dump(exclude_none=True) if media else None,
                     },
                 )
                 if not resp.is_success:
@@ -96,7 +101,7 @@ class DownloaderClient:
                     raise RuntimeError(err or f"Downloader returned {resp.status_code}")
                 return resp.json()
 
-        duplicate_id = torrent_service.find_active_duplicate(magnet, info_hash, file_idx)
+        duplicate_id = torrent_service.find_active_duplicate(magnet, info_hash, file_idx, media)
         job_id = torrent_service.start_torrent_download(
             title=title,
             magnet=magnet,
@@ -105,6 +110,7 @@ class DownloaderClient:
             size_bytes=size_bytes,
             priority=priority,
             request_key=request_key,
+            media=media,
         )
         return {"success": True, "job_id": job_id, "type": "torrent", "duplicate": duplicate_id == job_id}
 

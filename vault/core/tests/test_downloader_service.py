@@ -12,6 +12,9 @@ from services import media_library
 
 def test_ytdlp_download_owns_a_marked_directory_until_completion(tmp_path, monkeypatch):
     import services.download_service as module
+    from services.download_identity import DownloadIdentity
+    from services.media_index import get_index
+
     monkeypatch.setattr(module, 'DOWNLOADS_DIR', str(tmp_path))
     service = DownloadService()
     async def transfer(job, reservation):
@@ -19,7 +22,7 @@ def test_ytdlp_download_owns_a_marked_directory_until_completion(tmp_path, monke
         directory = Path(job.download_dir)
         assert directory.parent == tmp_path
         assert (directory / media_library.INCOMPLETE_MARKER).exists()
-        video = directory / 'Movie.mp4'
+        video = directory / '0001.mp4'
         video.write_bytes(b'completed')
     async def verify(job):
         from services.download_queue import downloaded_videos, verified_paths
@@ -27,11 +30,20 @@ def test_ytdlp_download_owns_a_marked_directory_until_completion(tmp_path, monke
     monkeypatch.setattr(service, '_transfer', transfer)
     monkeypatch.setattr(service, '_verify', verify)
     async def scenario():
-        job_id = service.start_download('https://video.example/watch', 'Movie')
+        media = DownloadIdentity(tmdb_id=21, media_type="movie", title="Movie", poster_path="/movie.jpg")
+        job_id = service.start_download('https://video.example/watch', 'Movie', media=media)
         await service._bg_tasks[job_id]
         assert service.get_job(job_id)['status'] == 'completed'
         assert not (tmp_path / job_id / media_library.INCOMPLETE_MARKER).exists()
-        assert (tmp_path / job_id / 'Movie.mp4').exists()
+        relative = f"{job_id}/0001.mp4"
+        index = get_index(tmp_path)
+        assert index.describe(relative)["tmdb_id"] == 21
+        assert index.get_file(relative)["poster_path"] == "/movie.jpg"
+        service.clear_history()
+        (tmp_path / relative).chmod(0o644)
+        index.reconcile()
+        assert index.get_file(relative)["tmdb_id"] == 21
+        assert media_library.find_matching_media(tmp_path, "Movie", "movie", tmdb_id=21)["relative_path"] == relative
     asyncio.run(scenario())
 
 
@@ -63,6 +75,34 @@ def test_downloader_client_local_fallback():
 def test_downloader_client_remote_delegation():
     client = DownloaderClient(downloader_url="http://downloader:8001")
     assert client.is_remote
+
+
+def test_catalog_identity_survives_the_remote_downloader_api(tmp_path, monkeypatch):
+    import httpx
+    from services import download_service, downloader_app, torrent_service
+    from services.download_identity import DownloadIdentity
+
+    for service_module in (download_service, torrent_service):
+        monkeypatch.setattr(service_module, "DOWNLOADS_DIR", str(tmp_path))
+    monkeypatch.setattr(torrent_service, "_aria2c_available", lambda: True)
+    monkeypatch.setattr(downloader_app.download_service, "_schedule", lambda job: None)
+    monkeypatch.setattr(downloader_app.torrent_service, "_schedule", lambda job: None)
+    monkeypatch.setattr(downloader_app.download_service, "_store", None)
+    monkeypatch.setattr(downloader_app.torrent_service, "_store", None)
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs:
+                        real_client(transport=httpx.ASGITransport(app=downloader_app.app), **kwargs))
+
+    async def scenario():
+        client = DownloaderClient("http://downloader:8001")
+        media = DownloadIdentity(tmdb_id=51, media_type="movie", title="Example")
+        http_job = await client.start_yt_dlp("https://example.test/clip.mp4", "Example", media=media)
+        torrent_job = await client.start_torrent("Example", "magnet:?xt=urn:btih:example", media=media)
+        for job in (http_job, torrent_job):
+            saved = await client.get_job(job["job_id"])
+            assert saved["media"] == media.model_dump(exclude_none=True)
+
+    asyncio.run(scenario())
 
 
 def test_remote_completion_refreshes_core_library_cache(tmp_path, monkeypatch):
@@ -157,13 +197,16 @@ def test_legacy_recovery_does_not_guess_managed_job_completion(tmp_path):
 
 def test_verified_publication_is_replayed_without_restarting_transfer(tmp_path, monkeypatch):
     import services.download_service as module
-    from services.download_queue import PARTIAL_GUARD, prepare_directory, source_fingerprint, verified_paths
+    from services.download_identity import DownloadIdentity
+    from services.download_queue import PARTIAL_GUARD, prepare_directory, transfer_fingerprint, verified_paths
+    from services.media_index import get_index
 
     monkeypatch.setattr(module, "DOWNLOADS_DIR", str(tmp_path))
     url = "https://video.example/clip"
     job = module.DownloadJob(url, "Verified")
+    job.media = DownloadIdentity(tmdb_id=15, title="Verified", media_type="movie")
     first = DownloadService()
-    first.store.add("yt_dlp", job, {"url": url}, source_fingerprint(url, "best", {}), "original")
+    first.store.add("yt_dlp", job, {"url": url}, transfer_fingerprint(job.media, url, "best", {}), "original")
     prepare_directory(job)
     directory = Path(job.download_dir)
     assert (directory / PARTIAL_GUARD).exists()
@@ -183,10 +226,30 @@ def test_verified_publication_is_replayed_without_restarting_transfer(tmp_path, 
         assert not (directory / media_library.INCOMPLETE_MARKER).exists()
         assert not (directory / PARTIAL_GUARD).exists()
         start_network.assert_not_awaited()
-        assert second.start_download(url, "Verified", request_key="original", quota_checked=True) == job.id
+        assert second.start_download(url, "Verified", request_key="original", quota_checked=True, media=job.media) == job.id
         assert second.get_job(job.id)["local_paths"] == [str(media)]
+        assert get_index(tmp_path).describe(f"{job.id}/{media.name}")["tmdb_id"] == 15
 
     asyncio.run(scenario())
+
+
+def test_season_pack_uses_file_episodes_and_leaves_other_titles_unassigned(tmp_path):
+    from services.download_identity import DownloadIdentity
+    from services.download_queue import TransferJob, prepare_directory, publish, verified_paths
+    from services.media_index import get_index
+
+    job = TransferJob(tmp_path, "Example S02E03", 0)
+    job.media = DownloadIdentity(tmdb_id=29, title="Example", media_type="tv", season=2, episode=3)
+    prepare_directory(job)
+    folder = Path(job.download_dir)
+    files = [folder / name for name in ("Example.S02E01.mkv", "Example.S02E03-E04.mkv", "Unrelated.S01E01.mkv")]
+    for path in files:
+        path.write_bytes(b"verified")
+    publish(job, tmp_path, verified_paths(folder, files))
+    library = get_index(tmp_path)
+    entries = [library.describe(path) for path in files]
+    assert [entry["tmdb_id"] for entry in entries] == [29, 29, None]
+    assert [entry["episode_numbers"] for entry in entries] == [[1], [3, 4], [1]]
 
 
 def test_duplicate_request_key_keeps_its_original_job_after_a_second_client_enqueues(tmp_path, monkeypatch):

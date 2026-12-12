@@ -244,6 +244,18 @@ def test_decoder_failure_is_retryable(discovery_page):
     assert ui.page.evaluate('retriedDecoder')
 
 
+@pytest.mark.parametrize('kind, endpoint', [('torrent', 'start-torrent'), ('embed', 'start-from-embed'), ('direct', 'start')])
+def test_download_from_detail_sends_movie_identity(discovery_page, kind, endpoint):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/tmdb/movie/7'] = {**ui.movie, 'poster_path': '/example.jpg', 'release_date': '2023-01-02'}
+    page.goto('https://streamvault.test/media/7?type=movie')
+    expect(page.locator('#detail-title')).to_have_text('Example')
+    with page.expect_request(f'**/api/downloads/{endpoint}') as request:
+        page.evaluate("kind => queueDownload({type: kind, url: 'https://video.test/file'})", kind)
+    assert request.value.post_data_json['media'] == {
+        'tmdb_id': 7, 'media_type': 'movie', 'title': 'Example', 'poster_path': '/example.jpg', 'year': 2023}
+
+
 @pytest.mark.parametrize('recovered', [False, True])
 def test_playback_falls_back_when_next_source_arrives_after_a_failure(discovery_page, recovered):
     ui, page = discovery_page, discovery_page.page

@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from config import settings
+from services.download_identity import DownloadIdentity
 from services.download_service import DownloadService
 from services.download_queue import TERMINAL
 from services.torrent_service import torrent_service
@@ -129,6 +130,7 @@ class YtDlpPayload(BaseModel):
     extra_headers: Optional[Dict[str, str]] = None
     priority: int = Field(0, ge=-1, le=1)
     request_key: str | None = Field(None, max_length=128)
+    media: DownloadIdentity | None = None
 
 
 class TorrentPayload(BaseModel):
@@ -139,6 +141,7 @@ class TorrentPayload(BaseModel):
     size_bytes: Optional[int] = Field(None, ge=0)
     priority: int = Field(0, ge=-1, le=1)
     request_key: str | None = Field(None, max_length=128)
+    media: DownloadIdentity | None = None
 
 
 @app.get("/health")
@@ -167,6 +170,7 @@ async def start_yt_dlp(payload: YtDlpPayload):
             quota_checked=True,
             priority=payload.priority,
             request_key=payload.request_key,
+            media=payload.media,
         )
         return {"success": True, "job_id": job_id, "type": "yt-dlp"}
     except ValueError as e:
@@ -178,7 +182,7 @@ async def start_yt_dlp(payload: YtDlpPayload):
 @app.post("/api/downloads/start-torrent")
 async def start_torrent(payload: TorrentPayload):
     try:
-        duplicate_id = torrent_service.find_active_duplicate(payload.magnet, payload.info_hash, payload.file_idx)
+        duplicate_id = torrent_service.find_active_duplicate(payload.magnet, payload.info_hash, payload.file_idx, payload.media)
         job_id = torrent_service.start_torrent_download(
             title=payload.title,
             magnet=payload.magnet,
@@ -187,6 +191,7 @@ async def start_torrent(payload: TorrentPayload):
             size_bytes=payload.size_bytes,
             priority=payload.priority,
             request_key=payload.request_key,
+            media=payload.media,
         )
         return {"success": True, "job_id": job_id, "type": "torrent", "duplicate": duplicate_id == job_id}
     except ValueError as exc:
