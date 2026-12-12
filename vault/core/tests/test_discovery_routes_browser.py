@@ -35,11 +35,14 @@ def discovery_page(regression_browser, browser_viewport):
         if url.path.startswith('/assets/'):
             asset = ASSETS / url.path.removeprefix('/assets/')
             return route.fulfill(path=asset) if asset.is_file() else route.fulfill(status=404)
-        if url.path in {'/browse', '/portal', '/catalog', '/media/7'}:
-            name = {'/browse': 'browse.html', '/portal': 'portal.html', '/catalog': 'catalog.html', '/media/7': 'media_detail.html'}[url.path]
+        if url.path in {'/browse', '/portal', '/catalog', '/media/7', '/media/downloaded'}:
+            name = {'/browse': 'browse.html', '/portal': 'portal.html', '/catalog': 'catalog.html'}.get(url.path, 'media_detail.html')
             user = SimpleNamespace(is_admin=True, can_download=True)
             request = Request({'type': 'http', 'headers': [(b'cookie', b'lang=en')], 'state': {'user': user}, 'query_string': url.query.encode()})
-            html = templates.get_template(name).render(request=request, tmdb_id=7, media_type=parse_qs(url.query).get('type', ['movie'])[0])
+            params = parse_qs(url.query)
+            download = payloads.get('downloaded_movie') if url.path == '/media/downloaded' or 'download' in params else None
+            html = templates.get_template(name).render(request=request, tmdb_id='' if url.path == '/media/downloaded' else 7,
+                media_type=parse_qs(url.query).get('type', ['movie'])[0], downloaded_movie=download)
             return route.fulfill(content_type='text/html', body=html)
         payload = payloads.get((url.path, parse_qs(url.query).get("page", ["1"])[0]), payloads.get(url.path, {}))
         status, data = payload if isinstance(payload, tuple) else (200, payload)
@@ -239,6 +242,31 @@ def test_decoder_failure_is_retryable(discovery_page):
     '''))
     ui.page.evaluate("loadSource({type: 'direct', url: '/fixture.m3u8'})")
     assert ui.page.evaluate('retriedDecoder')
+
+
+@pytest.mark.parametrize('recovered', [False, True])
+def test_playback_falls_back_when_next_source_arrives_after_a_failure(discovery_page, recovered):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/downloads/files/match'] = {'match': {
+        'url': '/fixtures/file.mp4', 'relative_path': 'file.mp4', 'duration_seconds': 100}}
+    pending = []
+    page.route('**/api/stream/resolve/7?*', lambda route: pending.append(route))
+    with page.expect_request('**/api/stream/resolve/7?*'):
+        page.goto('https://streamvault.test/media/7?type=movie')
+    page.evaluate("""() => {
+        SVLocalPlayback.open = async () => { throw new Error('Video could not open'); };
+    }""")
+    page.locator('#play-button').click()
+    expect(page.locator('#media-video')).to_have_count(1)
+    if recovered:
+        page.locator('#media-video').dispatch_event('playing')
+    pending[0].fulfill(json=[{'type': 'embed', 'source': 'Alternate server', 'url': '/embed-fallback'}])
+    if recovered:
+        expect(page.locator('#source-select')).to_contain_text('Alternate server')
+        expect(page.locator('#player-container iframe')).to_have_count(0)
+        expect(page.locator('#media-video')).to_have_count(1)
+    else:
+        expect(page.locator('#player-container iframe')).to_have_attribute('src', '/embed-fallback')
 
 
 @pytest.mark.parametrize('missing', ['Notification', 'EventSource', 'notification-permission'])
@@ -537,14 +565,100 @@ def test_downloaded_filter_hydrates_cards_without_waiting_for_metadata(discovery
     page.route('**/api/tmdb/search/movie?*', lambda route: route.fulfill(json=[ui.movie]))
     page.goto('https://streamvault.test/browse?view=downloads')
     card = page.locator('#browse-grid .poster-card').filter(has_text='Example')
-    expect(card).to_have_attribute('href', '/media/7?type=movie')
+    expect(card).to_have_attribute('href', '/media/7?type=movie&download=Example.mp4')
     card.focus()
     page.wait_for_function("document.activeElement?.dataset.id === '7'")
     assert len(pending) == 1
     pending[0].fulfill(json={**ui.movie, 'vote_average': 8.5})
     expect(card).to_contain_text('8.5')
     expect(card).to_be_focused()
-    expect(page.locator('#browse-grid .poster-card').filter(has_text='Unmatched')).to_have_attribute('href', '/downloads')
+    expect(page.locator('#browse-grid .poster-card').filter(has_text='Unmatched')).to_have_attribute(
+        'href', '/media/downloaded?path=Unmatched.mp4')
+
+
+def test_unidentified_download_opens_exact_file_and_can_sync_subtitles(discovery_page):
+    ui, page = discovery_page, discovery_page.page
+    item = {'title': 'Unidentified', 'relative_path': 'Film #1.mkv', 'media_type': 'movie'}
+    subtitle = {'url': '/fixtures/captions.vtt', 'language': 'en', 'label': 'English'}
+    replacement = {'url': '/fixtures/other.vtt', 'language': 'es', 'label': 'Spanish'}
+    ui.payloads['downloaded_movie'] = item
+    ui.payloads['/api/downloads/library'] = {'movies': [item]}
+    ui.payloads['/api/downloads/files/match'] = {'match': {**item, 'url': '/fixtures/video.mp4',
+        'duration_seconds': 100, 'audio_tracks': [{'stream_index': 2, 'codec': 'aac'}],
+        'subtitles': [subtitle, replacement]}}
+    ui.payloads['/api/downloads/files/catalog-metadata'] = {}
+    page.route('**/fixtures/captions.vtt', lambda route: route.fulfill(content_type='text/vtt',
+        body='WEBVTT\n\n00:00:02.000 --> 00:00:03.000\nCaption\n'))
+    page.route('**/api/downloads/files/subtitle-sync', lambda route: route.fulfill(json={'delay': 1.5}))
+    page.goto('https://streamvault.test/browse?view=downloads')
+    page.locator('#browse-grid .poster-card').click()
+    expect(page.locator('#detail-title')).to_have_text('Unidentified')
+    page.evaluate("""() => { SVLocalPlayback.open = async (video, source) => {
+        window.openedFile = source.relative_path;
+    }; }""")
+    page.locator('#play-button').click()
+    expect(page.locator('#media-video')).to_have_count(1)
+    assert page.evaluate('window.openedFile') == item['relative_path']
+    match_query = next(query for path, query in ui.calls if path == '/api/downloads/files/match')
+    assert parse_qs(match_query)['path'] == [item['relative_path']]
+    assert not any(path.startswith('/api/stream/resolve/') for path, _ in ui.calls)
+    page.locator('#subtitle-list [data-subtitle-index]').first.click()
+    sync = page.locator('#subtitle-sync-controls')
+    with page.expect_request('**/api/downloads/files/subtitle-sync') as request:
+        sync.get_by_role('button', name='Auto-sync').click()
+    assert request.value.post_data_json['audio'] == 2
+    expect(sync.locator('[data-subtitle-delay]')).to_have_text('+1.50 s')
+    sync.locator('[data-subtitle-later]').click()
+    expect(sync.locator('[data-subtitle-delay]')).to_have_text('+1.75 s')
+    page.evaluate("""() => {
+        const previousFetch = window.fetch;
+        window.fetch = (url, options) => url === '/api/downloads/files/subtitle-sync'
+            ? new Promise(resolve => { window.completeSync = () => resolve(Response.json({delay: -2})); })
+            : previousFetch(url, options);
+    }""")
+    sync.get_by_role('button', name='Auto-sync').click()
+    page.wait_for_function('typeof window.completeSync === "function"')
+    sync.locator('[data-subtitle-later]').click()
+    page.evaluate('window.completeSync()')
+    expect(sync.locator('[data-subtitle-delay]')).to_have_text('+2.00 s')
+    page.evaluate("""() => {
+        delete window.completeSync;
+        const previousFetch = window.fetch;
+        window.fetch = (url, options) => url === '/fixtures/other.vtt'
+            ? new Promise(resolve => { window.completeNewSubtitle = () => resolve(new Response(
+                'WEBVTT\\n\\n00:00:02.000 --> 00:00:03.000\\nCaption\\n')); })
+            : previousFetch(url, options);
+    }""")
+    sync.get_by_role('button', name='Auto-sync').click()
+    page.wait_for_function('typeof window.completeSync === "function"')
+    page.locator('#subtitle-list [data-subtitle-index]').nth(1).click()
+    page.wait_for_function('typeof window.completeNewSubtitle === "function"')
+    page.evaluate('window.completeSync()')
+    expect(sync.locator('[data-subtitle-delay]')).to_have_text('+2.00 s')
+    page.evaluate('window.completeNewSubtitle()')
+    expect(sync.locator('[data-subtitle-delay]')).to_have_text('0.00 s')
+
+
+def test_identified_download_still_plays_exact_copy_when_tmdb_is_unavailable(discovery_page):
+    ui, page = discovery_page, discovery_page.page
+    item = {'title': 'Exact copy', 'relative_path': 'folder/Copy #2.mkv', 'media_type': 'movie', 'tmdb_id': 7}
+    ui.payloads['downloaded_movie'] = item
+    ui.payloads['/api/downloads/library'] = {'movies': [item]}
+    ui.payloads['/api/tmdb/movie/7'] = (503, {})
+    ui.payloads['/api/downloads/files/catalog-metadata'] = (503, {})
+    ui.payloads['/api/downloads/files/match'] = {'match': {**item, 'url': '/fixtures/exact.mp4'}}
+    ui.payloads['/api/stream/resolve/7'] = [{'type': 'embed', 'source': 'Alternate', 'url': '/embed-fallback'}]
+    page.goto('https://streamvault.test/browse?view=downloads')
+    page.locator('#browse-grid .poster-card').click()
+    expect(page.locator('#detail-title')).to_have_text('Exact copy')
+    expect(page.locator('#source-select')).to_contain_text('Alternate')
+    page.evaluate("""() => { SVLocalPlayback.open = async (video, source) => {
+        window.openedFile = source.relative_path;
+    }; }""")
+    page.locator('#play-button').click()
+    assert page.evaluate('window.openedFile') == item['relative_path']
+    match_query = next(query for path, query in ui.calls if path == '/api/downloads/files/match')
+    assert parse_qs(match_query)['path'] == [item['relative_path']]
 
 
 def test_downloaded_filter_includes_federated_movies_and_series_on_later_pages(discovery_page):
@@ -573,11 +687,12 @@ def test_downloaded_filter_includes_federated_movies_and_series_on_later_pages(d
     cards = page.locator('#browse-grid .poster-card')
     more = page.locator('#load-more-button')
     expect(cards).to_have_count(1)
-    expect(cards).to_have_attribute('href', '/media/7?type=movie')
+    expect(cards).to_have_attribute('href', '/media/7?type=movie&download=Local.mp4')
     assert [params['page'] for params in calls] == [['1']]
     more.click()
     expect(cards).to_have_count(2)
-    expect(cards.filter(has_text='Remote movie')).to_have_attribute('href', '/media/9?type=movie')
+    expect(cards.filter(has_text='Remote movie')).to_have_attribute(
+        'href', '/media/9?type=movie&download=federation%3A1%3Amovie')
     page.locator('#type-filter').select_option('tv')
     expect(cards).to_have_count(1)
     expect(cards).to_have_attribute('href', '/media/8?type=tv')

@@ -196,7 +196,9 @@ async function loadDownloadedPage(filters, page, signal) {
     if (filters.query) params.set("q", filters.query);
     const data = await requestJSON(`/api/downloads/library?${params}`, signal);
     const items = (isSeries ? data.series : data.movies) || [];
-    return {items: isSeries ? groupDownloadedEpisodes(items) : items, hasMore: page < Number(data.pages || 1)};
+    const cards = isSeries ? groupDownloadedEpisodes(items) :
+        items.map(item => ({...item, downloaded_movie_path: item.relative_path}));
+    return {items: cards, hasMore: page < Number(data.pages || 1)};
 }
 
 const normalizeTitle = value => String(value || "").normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
@@ -220,7 +222,8 @@ function groupDownloadedEpisodes(episodes) {
 function hydrateDownloadedCards(items, cards) {
     const signal = state.controller.signal;
     const generation = state.generation;
-    const pending = items.filter(item => !item.poster_path && !item.poster_url);
+    const pending = items.filter(item => !item.poster_path && !item.poster_url ||
+        item.downloaded_movie_path && !item.tmdb_id && !item.id);
     state.metadataQueue = state.metadataQueue.then(async () => {
         for (let i = 0; i < pending.length && !signal.aborted; i += 4) {
             await Promise.all(pending.slice(i, i + 4).map(async item => {
@@ -245,8 +248,10 @@ async function enrichDownloadedItem(item, signal) {
     const year = Number(item.year) || null;
     const id = item.tmdb_id || item.id;
     if (!id && !query) return item;
-    const cacheKey = id ? `library:${TMDB_LANG}:${type}:${id}` :
-        `library:${TMDB_LANG}:${type}:${query}:${year || ""}`;
+    const identity = item.downloaded_movie_path
+        ? JSON.stringify([item.downloaded_movie_path, item.modified_at, item.size_bytes])
+        : `${query}:${year || ""}`;
+    const cacheKey = id ? `library:${TMDB_LANG}:${type}:${id}` : `library-v2:${TMDB_LANG}:${type}:${identity}`;
     try {
         let metadata;
         if (TMDB_CACHE.has(cacheKey)) {
@@ -256,6 +261,10 @@ async function enrichDownloadedItem(item, signal) {
             if (id) {
                 metadata = await requestJSON(`/api/tmdb/${type}/${id}?${params}`, signal);
                 if (Number(metadata.id) !== Number(id)) return item;
+            } else if (item.downloaded_movie_path) {
+                params.set("path", item.downloaded_movie_path);
+                metadata = await requestJSON(`/api/downloads/files/catalog-metadata?${params}`, signal);
+                if (!metadata?.id) metadata = null;
             } else {
                 params.set("q", query);
                 if (year) params.set("year", year);
@@ -270,7 +279,7 @@ async function enrichDownloadedItem(item, signal) {
                 }
                 metadata = matches.size === 1 ? matches.values().next().value : null;
             }
-            if (!signal.aborted) TMDB_CACHE.set(cacheKey, metadata);
+            if (!signal.aborted && (metadata || !item.downloaded_movie_path)) TMDB_CACHE.set(cacheKey, metadata);
         }
         return metadata ? {...metadata, ...item, id: metadata.id, poster_path: metadata.poster_path} : item;
     } catch (_) {
@@ -481,8 +490,13 @@ function renderCard(item) {
     const actions = state.view === 'favorites';
     const mediaType = item.media_type || state.mediaType;
     const id = item.tmdb_id || item.id;
+    const path = item.downloaded_movie_path;
+    const href = path && (item.tmdb_id
+        ? `/media/${item.tmdb_id}?${new URLSearchParams({type: "movie", download: path})}`
+        : `/media/downloaded?${new URLSearchParams({path})}`);
     const card = window.SVMediaCard.render({...item, media_type: mediaType}, {
         contextMenu: false, actions,
+        href,
         onRemoved: actions ? () => {
             state.favorites.delete(`${mediaType}:${id}`);
             renderCatalog(getFavoriteItems());

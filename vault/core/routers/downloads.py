@@ -23,6 +23,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -30,7 +31,7 @@ import threading
 import time
 from uuid import uuid4
 from urllib.parse import quote
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse, Response
@@ -48,11 +49,14 @@ from services.storage_policy import ensure_download_space
 from services.storage_maintenance import PlaybackFileResponse, protect_cache, reserve_cache_space, touch_cache
 from services.storage_reservations import reserve_space_async
 from services.media_index import get_index
-from services.media_identity import library_series_key, normalized_title
+from services.media_identity import choose_tmdb_candidate, library_series_key, normalized_title
+from services.tmdb_service import tmdb_service
+from services.subtitle_sync import SAMPLE_SECONDS, analyse_silences, estimate_delay, subtitle_intervals
 from services.media_response import media_file_response
 from services.media_work import active_playback_conversion, idle_cache_work
 from services.subtitle_content import subtitle_bytes_to_vtt as _subtitle_bytes_to_vtt, download_subtitle, MAX_SUBTITLE_BYTES, SubtitleTooLarge
 from services.media_library import (
+    VIDEO_EXTENSIONS,
     find_matching_media,
     resolve_library_path,
     scan_media_library,
@@ -785,6 +789,57 @@ async def _playable_path(path: str) -> Path:
     return media_path
 
 
+async def downloaded_movie_entry(path: str) -> dict:
+    peer_media = re.fullmatch(r"federation:([1-9][0-9]{0,17}):([a-f0-9]{64})", path)
+    if peer_media:
+        from services import federation_service
+
+        items = await asyncio.to_thread(federation_service.library_items, peer_id=int(peer_media[1]),
+                                        remote_id=peer_media[2])
+        entry = items[0] if items else None
+    else:
+        relative = Path(path)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise HTTPException(403, "Invalid download path")
+        await _playable_path(path)
+        try:
+            entry = await asyncio.to_thread(lambda: get_index(settings.DOWNLOADS_ROOT).describe(path))
+        except (FileNotFoundError, ValueError):
+            entry = None
+    if not entry or entry["media_type"] != "movie" or entry.get("file_status", "ready") != "ready":
+        raise HTTPException(404, "Downloaded movie not found")
+    return entry
+
+
+@router.get("/files/catalog-metadata")
+async def downloaded_movie_metadata(path: str = Query(min_length=1, max_length=2048),
+                                    lang: str = Query("en-US", max_length=16)):
+    entry = await downloaded_movie_entry(path)
+
+    def identify():
+        if entry.get("tmdb_id"):
+            return tmdb_service.get_movie_details(entry["tmdb_id"], lang) or {}
+        match = tmdb_service.find_movie_by_imdb(entry.get("imdb_id"), lang)
+        if match:
+            return tmdb_service.get_movie_details(match["id"], lang) or match
+        title, year = entry["title"], entry.get("year")
+        if entry.get("identification_status") == "review" or not normalized_title(title):
+            return {}
+        # Compare homonyms together and allow the calendar year to differ
+        # between a release's filename and TMDB's first listed release date.
+        candidates = tmdb_service.search_movie(title, language=lang)
+        match = choose_tmdb_candidate(candidates, title, year)
+        if not match:
+            alternate = "en-US" if lang.lower().startswith("es") else "es-ES"
+            candidates = [*candidates, *tmdb_service.search_movie(title, language=alternate)]
+            match = choose_tmdb_candidate(candidates, title, year)
+        if not match:
+            return {}
+        return tmdb_service.get_movie_details(match["id"], lang) or match
+
+    return await asyncio.to_thread(identify)
+
+
 def _remux_cache_path(media_path: Path, audio_map: str, *, hevc: bool = False, hdr: bool = False) -> Path:
     stat = media_path.stat()
     fingerprint = f"v3|{media_path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{audio_map}"
@@ -801,6 +856,48 @@ def _audio_map(tracks: dict, audio: Optional[int]) -> str:
     if not any(track["stream_index"] == audio for track in tracks["audio"]):
         raise HTTPException(422, "Audio track not found")
     return f"0:{audio}"
+
+
+SubtitleTime = Annotated[float, Field(ge=0, le=86400, allow_inf_nan=False)]
+_subtitle_sync_slot = asyncio.Semaphore(1)
+
+
+class SubtitleSyncRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=2048)
+    audio: int | None = Field(default=None, ge=0)
+    start: SubtitleTime
+    cues: list[tuple[SubtitleTime, SubtitleTime]] = Field(min_length=1, max_length=320)
+
+
+@router.post("/files/subtitle-sync")
+async def sync_downloaded_subtitle(request: Request, payload: SubtitleSyncRequest):
+    media_path = await _playable_path(payload.path)
+    if media_path.suffix.lower() not in VIDEO_EXTENSIONS:
+        raise HTTPException(404, "Video not found")
+    if _subtitle_sync_slot.locked():
+        raise HTTPException(503, "Subtitle synchronization is busy")
+    async with _subtitle_sync_slot:
+        try:
+            tracks = await asyncio.to_thread(_probe_media_tracks, media_path)
+            duration = min(SAMPLE_SECONDS, tracks["duration_seconds"] - payload.start)
+            if not tracks["audio"] or duration < 45 or len(subtitle_intervals(payload.cues, payload.start, duration)) < 6:
+                return {"delay": None}
+            audio_map = _audio_map(tracks, payload.audio)
+            analysis = asyncio.create_task(analyse_silences(media_path, audio_map, payload.start, duration))
+            try:
+                while not analysis.done():
+                    done, _ = await asyncio.wait((analysis,), timeout=.25)
+                    if not done and await request.is_disconnected():
+                        return {"delay": None}
+                silence = analysis.result()
+            finally:
+                if not analysis.done():
+                    analysis.cancel()
+                await asyncio.gather(analysis, return_exceptions=True)
+            delay = await asyncio.to_thread(estimate_delay, payload.cues, silence, payload.start, duration)
+            return {"delay": delay}
+        except (OSError, TimeoutError):
+            return {"delay": None}
 
 
 @router.get("/files/playback")

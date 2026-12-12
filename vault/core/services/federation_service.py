@@ -393,12 +393,14 @@ async def sync_peer(peer_id):
         _syncing.discard(peer_id)
 
 
-def library_items():
+def library_items(*, peer_id=None, remote_id=None):
     """Browse synchronized, playable media without contacting any remote node."""
     with database.SessionLocal() as db:
         query = db.query(database.FederatedMedia).join(database.FederationPeer).filter(
             database.FederationPeer.enabled.is_(True), database.FederationPeer.status == "online",
             database.FederationPeer.last_seen_at >= time.time() - PLAYABLE_WINDOW)
+        if peer_id is not None and remote_id is not None:
+            query = query.filter(database.FederatedMedia.peer_id == peer_id, database.FederatedMedia.remote_id == remote_id)
         items = []
         for item in query.options(joinedload(database.FederatedMedia.peer)).order_by(database.FederatedMedia.id):
             if item.media_type == "tv" and (item.season_number is None or item.episode_number is None):

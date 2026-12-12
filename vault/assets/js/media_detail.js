@@ -2,7 +2,9 @@
 
 const LANG      = window.APP_LANG === "es" ? "es" : "en";
 const TMDB_LANG = LANG === "es" ? "es-ES" : "en-US";
-const TMDB_ID   = window.MEDIA_TMDB_ID;
+let TMDB_ID     = window.MEDIA_TMDB_ID;
+const DOWNLOADED_MOVIE = window.MEDIA_DOWNLOAD;
+const DOWNLOAD_PROGRESS = DOWNLOADED_MOVIE ? `sv_download_progress:${DOWNLOADED_MOVIE.relative_path}` : null;
 const MTYPE     = (window.MEDIA_TYPE === "series" ? "tv" : window.MEDIA_TYPE) || "movie";
 
 const T = {
@@ -129,15 +131,18 @@ const state = {
     torrentStatsTimer: null,
     iframeTimer: null,
     sourceAttempt: 0,
+    playingSource: null,
+    pendingFailover: null,
     failedSources: new Set(),
     autoSourceFailover: true,
     downloadSubmitting: false,
     activeLocalSource: null,
+    localAudioTrack: null,
     remoteSubtitles: [],
     localSubtitles: [],
     activeSubtitleKey: null,
     subtitleBlobUrl: null,
-    subtitleController: null,
+    subtitleSearchController: null,
     localPlaybackOffset: 0,
     embedSubtitles: null,
     embedOverlayRaf: null,
@@ -189,12 +194,13 @@ const el = {
 /* Boot                                                                */
 /* ------------------------------------------------------------------ */
 async function boot() {
-    if (!TMDB_ID) { el.detailTitle.textContent = "404 – no TMDB ID"; return; }
+    if (!TMDB_ID && !DOWNLOADED_MOVIE) { el.detailTitle.textContent = "404 – no TMDB ID"; return; }
 
     connectNotificationSse();
 
     el.playBtn.addEventListener("click", playCurrentItem);
     el.favoriteBtn.addEventListener("click", toggleFavorite);
+    if (DOWNLOADED_MOVIE && !DOWNLOADED_MOVIE.tmdb_id) el.downloadBtn.hidden = true;
     el.downloadBtn.addEventListener("click", openDownloadPicker);
     document.getElementById("device-download-button")?.addEventListener("click", saveCurrentToDevice);
     el.downloadPickerClose?.addEventListener("click", closeDownloadPicker);
@@ -285,12 +291,13 @@ async function loadDetailMetadata() {
         document.getElementById("detail-error").hidden = false;
         return false;
     }
-    el.favoriteBtn.disabled = false;
-    if (retrying) el.favoriteBtn.focus();
+    el.favoriteBtn.disabled = !TMDB_ID;
+    if (retrying) (TMDB_ID ? el.favoriteBtn : el.playBtn).focus();
     const episodesReady = MTYPE !== "tv" || await loadSeasons();
 
-    void checkFavorite();
+    if (TMDB_ID) void checkFavorite();
     if (episodesReady) loadEpisodeSources();
+    if (DOWNLOADED_MOVIE) void enrichDownloadedMovie();
     return true;
 }
 
@@ -327,6 +334,7 @@ function loadEpisodeSources(playNext = false) {
 async function changeEpisode(seasonChanged, playNext = false, preferredEpisode = null) {
     state.streamController?.abort();
     state.progressController?.abort();
+    state.subtitleSearchController?.abort();
     state.subtitleController?.abort();
     closeDownloadPicker();
     destroyPlayer({keepFullscreen: playNext});
@@ -392,54 +400,77 @@ function showNextEpisode(video) {
 /* TMDB metadata                                                       */
 /* ------------------------------------------------------------------ */
 async function fetchItem() {
+    if (DOWNLOADED_MOVIE) {
+        renderItem({...DOWNLOADED_MOVIE, release_date: String(DOWNLOADED_MOVIE.year || "")});
+        return true;
+    }
     try {
         const ep = MTYPE === "tv"
             ? `/api/tmdb/tv/${TMDB_ID}?lang=${encodeURIComponent(TMDB_LANG)}`
             : `/api/tmdb/movie/${TMDB_ID}?lang=${encodeURIComponent(TMDB_LANG)}`;
         const resp = await fetch(ep);
         if (!resp.ok) throw new Error(`Metadata request failed: ${resp.status}`);
-        const data = await resp.json();
-        state.item = data;
-
-        const title  = data.title || data.name || T.untitled;
-        const year   = (data.release_date || data.first_air_date || "").split("-")[0];
-        const score = Number(data.vote_average || 0);
-        const rating = Number.isFinite(score) && score > 0 ? `${score.toFixed(1)}/10` : T.unrated;
-        const runtime = Number(data.runtime || data.episode_run_time?.[0] || 0);
-        const tLabel = MTYPE === "tv" ? T.series : T.movie;
-
-        document.title = `${title} · StreamVault`;
-        el.detailTitle.textContent = title;
-        el.detailMeta.textContent  = [tLabel, year, rating, runtime > 0 ? `${runtime} min` : ""].filter(Boolean).join(" · ");
-        el.detailDescription.textContent = data.overview || T.noSynopsis;
-        const genres = document.getElementById("detail-genres");
-        if (genres) genres.textContent = (data.genres || []).map(genre => genre.name).filter(Boolean).join(" · ");
-
-        const image = document.createElement("img");
-        image.width = 400;
-        image.height = 600;
-        image.decoding = "async";
-        const placeholder = document.createElement("span");
-        placeholder.textContent = LANG === "es" ? "Sin carátula" : "No artwork";
-        el.detailPoster.replaceChildren(image, placeholder);
-        window.SVArtwork.setImage(image, data.poster_path || data.poster_url, { alt: title, placeholder });
-
-        // Set the cinematic backdrop on the player placeholder.
-        const bgImg = data.backdrop_path || data.poster_path;
-        if (bgImg) {
-            const ph = document.getElementById("player-placeholder");
-            if (ph) {
-                window.SVArtwork.setBackdrop(ph, bgImg);
-            }
-            const pageBg = document.getElementById("detail-page-bg");
-            if (pageBg) {
-                window.SVArtwork.setBackdrop(pageBg, data.backdrop_path);
-            }
-        }
+        renderItem(await resp.json());
         return true;
     } catch (e) {
         el.detailTitle.textContent = LANG === "es" ? "No se pudo cargar" : "Could not load details";
         return false;
+    }
+}
+
+async function enrichDownloadedMovie() {
+    try {
+        const params = new URLSearchParams({path: DOWNLOADED_MOVIE.relative_path, lang: TMDB_LANG});
+        const response = await fetch(`/api/downloads/files/catalog-metadata?${params}`);
+        if (!response.ok) return;
+        const metadata = await response.json();
+        if (!metadata?.id || state.pageHidden) return;
+        TMDB_ID = String(metadata.id);
+        renderItem({...state.item, ...metadata});
+        el.favoriteBtn.disabled = false;
+        void checkFavorite();
+        if (!state.activeLocalSource) void loadProgress();
+        if (!state.videoSubtitles) void loadSubtitles();
+    } catch (_) { /* The download remains available when TMDB is unavailable. */ }
+}
+
+function renderItem(data) {
+    state.item = data;
+
+    const title  = data.title || data.name || T.untitled;
+    const year   = (data.release_date || data.first_air_date || "").split("-")[0];
+    const score = Number(data.vote_average || 0);
+    const rating = Number.isFinite(score) && score > 0 ? `${score.toFixed(1)}/10` : T.unrated;
+    const runtime = Number(data.runtime || data.episode_run_time?.[0] || 0);
+    const tLabel = MTYPE === "tv" ? T.series : T.movie;
+
+    document.title = `${title} · StreamVault`;
+    el.detailTitle.textContent = title;
+    el.detailMeta.textContent  = [tLabel, year, rating, runtime > 0 ? `${runtime} min` : ""].filter(Boolean).join(" · ");
+    el.detailDescription.textContent = data.overview || T.noSynopsis;
+    const genres = document.getElementById("detail-genres");
+    if (genres) genres.textContent = (data.genres || []).map(genre => genre.name).filter(Boolean).join(" · ");
+
+    const image = document.createElement("img");
+    image.width = 400;
+    image.height = 600;
+    image.decoding = "async";
+    const placeholder = document.createElement("span");
+    placeholder.textContent = LANG === "es" ? "Sin carátula" : "No artwork";
+    el.detailPoster.replaceChildren(image, placeholder);
+    window.SVArtwork.setImage(image, data.poster_path || data.poster_url, { alt: title, placeholder });
+
+    // Set the cinematic backdrop on the player placeholder.
+    const bgImg = data.backdrop_path || data.poster_path;
+    if (bgImg) {
+        const ph = document.getElementById("player-placeholder");
+        if (ph) {
+            window.SVArtwork.setBackdrop(ph, bgImg);
+        }
+        const pageBg = document.getElementById("detail-page-bg");
+        if (pageBg) {
+            window.SVArtwork.setBackdrop(pageBg, data.backdrop_path);
+        }
     }
 }
 
@@ -534,16 +565,18 @@ async function autoLoadStreams() {
             state._playPending = false;
             playCurrentItem();
         }
+        if (state.pendingFailover !== null) tryNextSource(state.pendingFailover);
     };
 
-    const groups = [[], [], []];
+    const groups = [[], [], [], []];
     const update = (index, sources) => {
         if (ctrl.signal.aborted || !sources.length) return;
         groups[index] = sources;
         const seen = new Set();
         publishSources(groups.flat().filter(source => {
-            if (!source.url || seen.has(source.url)) return false;
-            seen.add(source.url);
+            const key = source.playback_url || source.url;
+            if (!source.url || seen.has(key)) return false;
+            seen.add(key);
             return true;
         }));
     };
@@ -551,15 +584,31 @@ async function autoLoadStreams() {
     const aborted = new Promise(resolve => ctrl.signal.addEventListener("abort", resolve, {once: true}));
     let preferenceTimer;
     try {
-        const local = findLocalSource(ctrl.signal).then(localSource => {
+        const exactPeer = DOWNLOADED_MOVIE?.playback_url;
+        const includeOtherSources = !DOWNLOADED_MOVIE || Boolean(DOWNLOADED_MOVIE.tmdb_id);
+        if (exactPeer) {
+            update(0, [{...DOWNLOADED_MOVIE, url: DOWNLOADED_MOVIE.playback_url, type: "federation",
+                source: DOWNLOADED_MOVIE.peer_name, quality: DOWNLOADED_MOVIE.quality}]);
+            if (!includeOtherSources) return;
+        }
+        const exactPath = exactPeer ? null : DOWNLOADED_MOVIE?.relative_path;
+        const local = (async () => {
+            let localSource = await findLocalSource(ctrl.signal, exactPath);
+            if (!localSource && exactPath && includeOtherSources && !ctrl.signal.aborted) {
+                localSource = await findLocalSource(ctrl.signal);
+            }
             if (!localSource || ctrl.signal.aborted) return;
             state.localSubtitles = localSource.subtitles || [];
             renderAvailableSubtitles();
             repairLocalProgressDuration(localSource);
-            update(0, [localSource]);
+            update(1, [localSource]);
             void maybeAutoActivateSubtitle();
-        });
-        const peers = findFederatedSources(params, ctrl.signal).then(sources => update(1, sources));
+        })();
+        if (!includeOtherSources) {
+            await local;
+            return;
+        }
+        const peers = findFederatedSources(params, ctrl.signal).then(sources => update(2, sources));
         const firstParty = Promise.allSettled([local, peers]);
         // Give the local catalogue priority while keeping a slow node from
         // blocking the fallback provider request.
@@ -572,7 +621,7 @@ async function autoLoadStreams() {
             const response = await fetch(`/api/stream/resolve/${TMDB_ID}?${params}`, {signal: ctrl.signal});
             if (!response.ok) return false;
             const sources = await response.json();
-            if (Array.isArray(sources)) update(2, sources);
+            if (Array.isArray(sources)) update(3, sources);
             return true;
         })().catch(() => false);
         const settled = await Promise.race([Promise.all([firstParty, external]), aborted]);
@@ -585,6 +634,7 @@ async function autoLoadStreams() {
         clearTimeout(preferenceTimer);
         if (state.streamController === ctrl && !state.pageHidden) {
             state.streamsLoading = false;
+            if (state.pendingFailover !== null) tryNextSource(state.pendingFailover);
             if (!state.streams.length && el.detailStatus.textContent !== T.noSources) {
                 el.detailStatus.textContent = T.resolverError;
                 renderSourceChoices([], T.resolverError);
@@ -602,10 +652,11 @@ async function findFederatedSources(params, signal) {
     } catch (_) { return []; }
 }
 
-async function findLocalSource(signal) {
+async function findLocalSource(signal, path) {
     const title = state.item?.title || state.item?.name;
     if (!title) return null;
     const params = new URLSearchParams({ title, media_type: MTYPE });
+    if (path) params.set("path", path);
     const originalTitle = state.item?.original_title || state.item?.original_name;
     if (originalTitle) params.set("original_title", originalTitle);
     if (/^\d+$/.test(TMDB_ID)) params.set("tmdb_id", TMDB_ID);
@@ -636,7 +687,8 @@ async function findLocalSource(signal) {
 }
 
 function renderSourceChoices(sources, message = "") {
-    const selectedUrl = state.streams[Number(el.sourceSelect.value || 0)]?.url;
+    const selectedUrl = DOWNLOADED_MOVIE ? state.playingSource?.url :
+        state.streams[Number(el.sourceSelect.value || 0)]?.url;
     const focusedChoice = document.activeElement?.closest("#source-list [data-source-index]");
     const focusedUrl = state.streams[Number(focusedChoice?.dataset.sourceIndex)]?.url;
     const scrollTop = el.sourceList.scrollTop;
@@ -773,6 +825,7 @@ function loadPlaybackLibrary(name, url) {
 
 async function loadSource(source) {
     destroyPlayer({keepFullscreen: true});
+    state.playingSource = source;
     if (el.audioWrapper) el.audioWrapper.style.display = "none";
 
     const attempt = state.sourceAttempt;
@@ -788,8 +841,7 @@ async function loadSource(source) {
             if (attempt !== state.sourceAttempt) return;
             // Preserve native playback in wrappers when a CDN is unavailable.
             if (!nativeSupport) {
-                setPlayerContent(`<div class="player-placeholder" role="alert">${T.sourceLoadError}</div>`);
-                tryNextSource("decoder-error");
+                tryNextSource(attempt);
                 return;
             }
         }
@@ -824,16 +876,18 @@ async function loadSource(source) {
         const iframe = el.playerContainer.querySelector("iframe");
         const attempt = ++state.sourceAttempt;
         state.iframeTimer = setTimeout(() => {
-            if (attempt === state.sourceAttempt) tryNextSource("timeout");
+            tryNextSource(attempt);
         }, 15000);
         iframe.addEventListener("load", () => {
-            if (attempt === state.sourceAttempt && state.iframeTimer) {
+            if (attempt !== state.sourceAttempt) return;
+            if (state.iframeTimer) {
                 clearTimeout(state.iframeTimer);
                 state.iframeTimer = null;
             }
             initEmbedSubtitleOverlay();
+            void maybeAutoActivateSubtitle();
         }, { once: true });
-        iframe.addEventListener("error", () => tryNextSource("iframe-error"), { once: true });
+        iframe.addEventListener("error", () => tryNextSource(attempt), { once: true });
         return;
     }
 
@@ -841,7 +895,7 @@ async function loadSource(source) {
     const video = document.getElementById("media-video");
     interceptVideoFullscreen(video);
     attachProgressTracking(video);
-    video.addEventListener("error", () => tryNextSource("video-error"));
+    video.addEventListener("error", () => tryNextSource(attempt));
 
     if (window.SVInitCustomPlayer) {
         let displayTitle = state.item?.title || state.item?.name || "Video";
@@ -878,7 +932,7 @@ async function loadSource(source) {
                 state.hls = null;
                 video.pause();
                 video._svSetStatus?.("error");
-                tryNextSource("hls-error");
+                tryNextSource(attempt);
             }
         });
         hls.loadSource(url);
@@ -887,6 +941,7 @@ async function loadSource(source) {
         video.src = url;
         video.play().catch(error => video._svSetStatus?.(error.name === "NotAllowedError" ? "blocked" : "error"));
     }
+    void maybeAutoActivateSubtitle();
 }
 
 async function loadFederatedSource(source) {
@@ -904,12 +959,13 @@ async function loadFederatedSource(source) {
     } catch (error) {
         if (attempt !== state.sourceAttempt) return;
         showToast(T.sourceLoadError, error.message, "error");
-        tryNextSource("federation-error");
+        tryNextSource(attempt);
     }
 }
 
 async function loadLocalSource(source, selectedStreamIndex) {
     state.activeLocalSource = source;
+    state.playingSource ||= source;
     setPlayerContent('<video id="media-video" playsinline webkit-playsinline></video>');
     const video = document.getElementById("media-video");
     interceptVideoFullscreen(video);
@@ -918,13 +974,18 @@ async function loadLocalSource(source, selectedStreamIndex) {
     const chosen = Number.isFinite(selectedStreamIndex)
         ? selectedStreamIndex
         : tracks[0]?.stream_index;
+    state.localAudioTrack = chosen ?? null;
     const resumeAt = savedResumePosition(source.duration_seconds);
 
     const dur = Number(source.duration_seconds || (state.item?.runtime ? state.item.runtime * 60 : 0));
     const playbackOptions = {
         audio: chosen,
         onOffset: (offset) => { state.localPlaybackOffset = offset; },
-        onError: (error) => showToast(T.sourceLoadError, error.message, "error"),
+        onError(error) {
+            if (!video.isConnected || state.activeLocalSource !== source) return;
+            tryNextSource();
+            if (video.isConnected && state.pendingFailover === null) showToast(T.sourceLoadError, error.message, "error");
+        },
     };
     const onSeek = (start) => window.SVLocalPlayback.seek(video, source, {...playbackOptions, start});
 
@@ -961,18 +1022,18 @@ async function loadLocalSource(source, selectedStreamIndex) {
     }
     attachProgressTracking(video, source.duration_seconds, () => Number(video.dataset.playbackOffset || 0));
     try {
+        void maybeAutoActivateSubtitle();
         await window.SVLocalPlayback.open(video, source, {
             ...playbackOptions, start: resumeAt,
         });
     } catch (error) {
-        if (video.isConnected && state.activeLocalSource === source) playbackOptions.onError(error);
+        playbackOptions.onError(error);
     }
 }
 
 function onPlayerMessage(event) {
-    const index = Number(el.sourceSelect.value || 0);
-    const source = state.streams[index];
-    if (!source || source.type !== "embed") return;
+    const source = state.playingSource;
+    if (source?.type !== "embed") return;
     const acceptedOrigin = source.failure_origin || source.origin;
     if (!acceptedOrigin || event.origin !== acceptedOrigin) return;
 
@@ -986,7 +1047,7 @@ function onPlayerMessage(event) {
     const failed = source.failure_event
         ? eventType === source.failure_event
         : ["PLAYER_ERROR", "MEDIA_ERROR", "PLAYBACK_ERROR", "error"].includes(eventType);
-    if (failed) { tryNextSource(eventType); return; }
+    if (failed) { tryNextSource(); return; }
 
     if (eventType !== "MEDIA_DATA") return;
     const media = currentMediaProgress(payload);
@@ -994,6 +1055,7 @@ function onPlayerMessage(event) {
     const progress = Number(media.watched ?? media.currentTime ?? media.current_time);
     const duration = Number(media.duration ?? media.totalDuration ?? 0);
     if (Number.isFinite(progress) && progress >= 0) {
+        if (progress > 0) markPlaybackRecovered();
         state.progressRecorder ??= makeProgressRecorder();
         state.progressRecorder.schedule(() => [progress, Number.isFinite(duration) ? duration : 0,
             duration > 0 && progress >= duration * 0.9]);
@@ -1028,22 +1090,48 @@ function currentMediaProgress(payload) {
     return item?.progress || item;
 }
 
-function tryNextSource() {
-    if (!state.autoSourceFailover || state.streams.length < 2) return;
-    const current = Number(el.sourceSelect.value || 0);
-    state.failedSources.add(current);
-    for (let offset = 1; offset < state.streams.length; offset += 1) {
-        const next = (current + offset) % state.streams.length;
-        if (state.failedSources.has(next)) continue;
-        el.sourceSelect.value = String(next);
-        syncSourceSelection();
-        updateDeviceDownloadButton();
-        const source = state.streams[next];
-        el.detailStatus.textContent = T.sourceFallback(source.source || "source");
-        loadSource(source);
-        return;
+function tryNextSource(attempt = state.sourceAttempt) {
+    const failed = state.playingSource;
+    if (attempt !== state.sourceAttempt || !failed) return;
+    state.failedSources.add(failed.url);
+    state.pendingFailover = null;
+    if (state.autoSourceFailover) {
+        const current = state.streams.findIndex(source => source.url === failed.url);
+        const ordered = [...state.streams.slice(current + 1), ...state.streams.slice(0, current + 1)];
+        const source = ordered.find(source => source.type !== "external" && !state.failedSources.has(source.url));
+        if (source) {
+            const next = state.streams.indexOf(source);
+            el.sourceSelect.value = String(next);
+            syncSourceSelection();
+            updateDeviceDownloadButton();
+            if (el.detailStatus) el.detailStatus.textContent = T.sourceFallback(source.source || "source");
+            void loadSource(source);
+            return;
+        }
+        if (state.streamsLoading) {
+            state.pendingFailover = attempt;
+            if (el.detailStatus) el.detailStatus.textContent = T.searchingSources;
+            return;
+        }
     }
-    el.detailStatus.textContent = T.sourceLoadError;
+    if (el.detailStatus) el.detailStatus.textContent = T.sourceLoadError;
+    if (!el.playerContainer.querySelector("video")) {
+        setPlayerContent(`<div class="player-placeholder"><div role="alert">${T.sourceLoadError}</div>
+            <button type="button" class="button button--primary">${T.play}</button></div>`);
+        el.playerContainer.querySelector(".player-placeholder button").onclick = () => {
+            state.failedSources.clear();
+            void loadSource(failed);
+        };
+    }
+}
+
+function markPlaybackRecovered(attempt = state.sourceAttempt) {
+    const source = state.playingSource;
+    if (attempt !== state.sourceAttempt || !source) return;
+    state.failedSources.delete(source.url);
+    if (state.pendingFailover !== attempt) return;
+    state.pendingFailover = null;
+    if (el.detailStatus) el.detailStatus.textContent = T.sourcesFound(state.streams.length);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1124,7 +1212,7 @@ function loadTorrentSource(source) {
         file.renderTo(video, { autoplay: true }, (err) => {
             if (err) {
                 el.torrentInfo.textContent = T.sourceLoadError;
-                tryNextSource("torrent-error");
+                tryNextSource(attempt);
             }
         });
 
@@ -1333,19 +1421,74 @@ function _onFsChange() {
 /* ------------------------------------------------------------------ */
 
 let subtitleSyncControls;
+let subtitleSyncRequest = null;
+let subtitleSyncMessage = "";
 const subtitleSync = {
     isActive: () => Boolean(state.videoSubtitles || state.embedSubtitles),
     getDelay: () => -(state.videoSubtitles ? state.videoSubtitleOffset : state.embedSubtitleOffset / 1000),
+    canAutoSync: () => Boolean(state.videoSubtitles && !state.subtitleController && state.activeLocalSource?.type === "local" &&
+        state.activeLocalSource.relative_path && state.activeLocalSource.audio_tracks?.length),
+    isAutoSyncing: () => Boolean(subtitleSyncRequest),
+    autoSyncStatus: () => subtitleSyncMessage,
+    autoSync: autoSyncSubtitle,
     setDelay(delay) {
+        cancelSubtitleSync();
         // The overlay samples a later cue to show subtitles earlier; the UI
         // exposes the usual convention: negative = earlier, positive = later.
         if (state.videoSubtitles) {
             state.videoSubtitleOffset = -delay;
+            state.videoSubtitles.updateNativeTiming();
             state._videoSubTimeUpdate?.();
         } else if (state.embedSubtitles) state.embedSubtitleOffset = -delay * 1000;
         updateSubtitleSyncControls();
     }
 };
+
+function cancelSubtitleSync() {
+    subtitleSyncRequest?.abort();
+    subtitleSyncRequest = null;
+    subtitleSyncMessage = "";
+}
+
+async function autoSyncSubtitle() {
+    if (!subtitleSync.canAutoSync() || subtitleSyncRequest) return;
+    const {video, cues} = state.videoSubtitles;
+    const source = state.activeLocalSource;
+    const position = window.SVLocalPlayback.currentTime(video);
+    const start = Math.max(0, Math.min(position - 30, (source.duration_seconds || position + 85) - 85));
+    const sample = cues.filter(cue => cue.end > start && cue.start < start + 85).slice(0, 320)
+        .map(cue => [cue.start, cue.end]);
+    const request = subtitleSyncRequest = new AbortController();
+    const timer = setTimeout(() => request.abort(), 25000);
+    subtitleSyncMessage = LANG === "es" ? "Analizando un tramo de audio…" : "Analysing a short audio sample…";
+    updateSubtitleSyncControls();
+    const inconclusive = LANG === "es"
+        ? "No se encontró un ajuste fiable. Puedes ajustarlo manualmente."
+        : "No reliable timing match. You can still adjust manually.";
+    try {
+        const response = await fetch("/api/downloads/files/subtitle-sync", {
+            method: "POST", headers: {"Content-Type": "application/json"}, signal: request.signal,
+            body: JSON.stringify({path: source.relative_path, audio: state.localAudioTrack, start, cues: sample}),
+        });
+        const {delay} = response.ok ? await response.json() : {};
+        if (subtitleSyncRequest !== request) return;
+        subtitleSyncRequest = null;
+        if (Number.isFinite(delay) && Math.abs(delay) <= 12) {
+            subtitleSync.setDelay(delay);
+            subtitleSyncMessage = LANG === "es" ? "Ajuste automático aplicado." : "Automatic timing applied.";
+        } else if (response.status === 503) {
+            subtitleSyncMessage = LANG === "es" ? "Hay otro análisis en curso. Inténtalo en unos segundos." :
+                "Another analysis is in progress. Try again in a few seconds.";
+        } else subtitleSyncMessage = inconclusive;
+    } catch (_) {
+        if (subtitleSyncRequest !== request) return;
+        subtitleSyncRequest = null;
+        subtitleSyncMessage = inconclusive;
+    } finally {
+        clearTimeout(timer);
+    }
+    updateSubtitleSyncControls();
+}
 
 function updateSubtitleSyncControls() {
     const host = document.getElementById('subtitle-sync-controls');
@@ -1575,15 +1718,21 @@ async function loadProgress() {
     state.progressController?.abort();
     const controller = state.progressController = new AbortController();
     try {
+        let progress;
+        if (DOWNLOAD_PROGRESS) {
+            try { progress = JSON.parse(localStorage.getItem(DOWNLOAD_PROGRESS)); } catch (_) {}
+        }
         const params = new URLSearchParams();
         if (MTYPE === "tv") {
             if (el.seasonSelect.value)  params.set("season_number",  el.seasonSelect.value);
             if (el.episodeSelect.value) params.set("episode_number", el.episodeSelect.value);
         }
-        const resp = await fetch(`/api/library/history/progress/${MTYPE}/${TMDB_ID}?${params}`, {signal: controller.signal});
-        const data = await resp.json();
+        if (TMDB_ID && !progress) {
+            const resp = await fetch(`/api/library/history/progress/${MTYPE}/${TMDB_ID}?${params}`, {signal: controller.signal});
+            if (resp.ok) progress = (await resp.json()).item;
+        }
         if (controller.signal.aborted) return;
-        state.currentProgress = data.item;
+        state.currentProgress = progress;
         const resumeAt = savedResumePosition(state.currentProgress?.duration_seconds);
         setBtnLabel(el.playBtn, resumeAt
             ? T.continueLabel(fmtClock(resumeAt))
@@ -1605,6 +1754,8 @@ function savedResumePosition(knownDuration = 0) {
 }
 
 function attachProgressTracking(video, knownDuration = 0, resumeOffset = 0) {
+    const attempt = state.sourceAttempt;
+    video.addEventListener("playing", () => markPlaybackRecovered(attempt));
     const recorder = state.progressRecorder = makeProgressRecorder();
     const init = typeof resumeOffset === "function" || resumeOffset > 0 ? 0 : savedResumePosition(knownDuration);
     video.addEventListener("loadedmetadata", () => {
@@ -1649,7 +1800,12 @@ function repairLocalProgressDuration(source) {
 function persistProgress(progressSeconds, durationSeconds, completed, episode = episodeIdentity()) {
     if (!state.item) return;
     const [season, number] = episode.split(":");
-    window.SVPlaybackHistory.send(episode, {
+    if (DOWNLOAD_PROGRESS) {
+        try { localStorage.setItem(DOWNLOAD_PROGRESS, JSON.stringify({
+            progress_seconds: progressSeconds, duration_seconds: durationSeconds, completed,
+        })); } catch (_) {}
+    }
+    if (TMDB_ID) window.SVPlaybackHistory.send(episode, {
                 tmdb_id:       TMDB_ID,
                 media_type:    MTYPE,
                 title:         state.item.title || state.item.name || T.untitled,
@@ -1678,9 +1834,13 @@ function persistProgress(progressSeconds, durationSeconds, completed, episode = 
 /* Subtitles                                                           */
 /* ------------------------------------------------------------------ */
 async function loadSubtitles() {
-    state.subtitleController?.abort();
+    if (!TMDB_ID) {
+        renderAvailableSubtitles({message: T.noSubtitles});
+        return;
+    }
+    state.subtitleSearchController?.abort();
     const controller = new AbortController();
-    state.subtitleController = controller;
+    state.subtitleSearchController = controller;
     state.remoteSubtitles = [];
     el.subtitleSummary.textContent = T.checkingSubs;
     el.subtitleSummary.hidden = false;
@@ -1762,13 +1922,18 @@ function syncSubtitleSelection() {
 }
 
 async function maybeAutoActivateSubtitle() {
-    if (state.subtitleAutoActivated || !state.remoteSubtitles.length) return;
+    if (state.subtitleAutoActivated || state.subtitleController || state.activeSubtitleKey ||
+        !el.playerContainer.querySelector("video, iframe")) return;
     const prefLang = state.subtitleLangPref;
     if (!prefLang) return;
-    const langCode = prefLang.slice(0, 2).toLowerCase();
-    const match = state.remoteSubtitles.find(
-        (s) => (s.language || "").slice(0, 2).toLowerCase() === langCode,
-    );
+    const normalizeLanguage = value => {
+        const code = String(value || "").toLowerCase().split("-")[0];
+        return ({eng: "en", spa: "es", por: "pt", fra: "fr", fre: "fr", deu: "de", ger: "de"})[code] || code;
+    };
+    const langCode = normalizeLanguage(prefLang);
+    const local = state.activeLocalSource?.subtitles?.find(s => normalizeLanguage(s.language) === langCode);
+    const match = local ? {...local, play_url: local.url} :
+        state.remoteSubtitles.find(s => normalizeLanguage(s.language) === langCode);
     if (match) {
         state.subtitleAutoActivated = true;
         await activateSubtitle(match);
@@ -1792,6 +1957,8 @@ async function activateSubtitle(item, {notify = true} = {}) {
 async function activateVideoSubtitle(item, video, notify = true) {
     state.subtitleController?.abort();
     const controller = state.subtitleController = new AbortController();
+    cancelSubtitleSync();
+    updateSubtitleSyncControls();
     const attempt = state.sourceAttempt;
     try {
         const response = await fetch(item.play_url, { credentials: "same-origin", signal: controller.signal });
@@ -1839,13 +2006,30 @@ async function activateVideoSubtitle(item, video, notify = true) {
         trackEl.src = state._videoSubBlobUrl;
         trackEl.default = true;
         video.appendChild(trackEl);
-        // Wait for the track to load, then set it to hidden.
+        // Native fullscreen renders the track, so keep its times aligned
+        // with the overlay when playback starts at a transcoded offset.
+        const originalTimes = new WeakMap();
+        let appliedShift = null;
+        function updateNativeTiming() {
+            const shift = -state.videoSubtitleOffset - Number(video.dataset.playbackOffset || 0);
+            if (shift === appliedShift || !trackEl.track?.cues?.length) return;
+            appliedShift = shift;
+            for (const cue of Array.from(trackEl.track.cues)) {
+                if (!originalTimes.has(cue)) originalTimes.set(cue, [cue.startTime, cue.endTime]);
+                const [start, end] = originalTimes.get(cue);
+                cue.startTime = Math.max(0, start + shift);
+                cue.endTime = Math.max(.001, end + shift);
+            }
+        }
         trackEl.addEventListener("load", () => {
-            if (trackEl.track) trackEl.track.mode = "hidden";
+            if (trackEl.track) trackEl.track.mode = document.fullscreenElement === video ||
+                document.webkitFullscreenElement === video ? "showing" : "hidden";
+            updateNativeTiming();
         }, { once: true });
 
-        state.videoSubtitles = { item, cues, video };
+        state.videoSubtitles = { item, cues, video, updateNativeTiming };
         state.videoSubtitleOffset = 0;
+        video.addEventListener("sv-playback-position", updateNativeTiming);
 
         // The remux endpoint now produces a full seekable MP4 and the browser
         // seeks natively, so video.currentTime already reflects the real movie
@@ -1895,10 +2079,16 @@ async function activateVideoSubtitle(item, video, notify = true) {
         if (controller.signal.aborted || attempt !== state.sourceAttempt || !video.isConnected) return;
         console.error("subtitle activation:", error);
         showToast("Subtitles", LANG === "es" ? "No se pudo cargar esta pista de subtítulos." : "Could not load this subtitle track.", "warn");
+    } finally {
+        if (state.subtitleController === controller) {
+            state.subtitleController = null;
+            updateSubtitleSyncControls();
+        }
     }
 }
 
 function stopVideoSubtitleOverlay() {
+    cancelSubtitleSync();
     state.subtitleController?.abort();
     state.subtitleController = null;
     if (state._videoSubKeyHandler) document.removeEventListener("keydown", state._videoSubKeyHandler);
@@ -1909,6 +2099,7 @@ function stopVideoSubtitleOverlay() {
     state._videoSubTimeUpdate = null;
     // Clean up native track element and blob URL.
     if (state.videoSubtitles?.video) {
+        state.videoSubtitles.video.removeEventListener("sv-playback-position", state.videoSubtitles.updateNativeTiming);
         const oldTrack = state.videoSubtitles.video.querySelector("track[data-sub-track]");
         if (oldTrack) oldTrack.remove();
     }
@@ -2110,6 +2301,9 @@ function connectNotificationSse() {
 /* Cleanup                                                             */
 /* ------------------------------------------------------------------ */
 function destroyPlayer({keepFullscreen = false} = {}) {
+    state.playingSource = null;
+    state.pendingFailover = null;
+    state.subtitleAutoActivated = false;
     state.federationPlaybackController?.abort();
     state.progressRecorder?.close();
     state.progressRecorder = null;
@@ -2128,6 +2322,7 @@ function destroyPlayer({keepFullscreen = false} = {}) {
     if (state.wtClient) { try { state.wtClient.destroy(); } catch (_) {} state.wtClient = null; }
     el.torrentStatus.hidden = true;
     state.activeLocalSource = null;
+    state.localAudioTrack = null;
     state.localPlaybackOffset = 0;
     state.activeSubtitleKey = null;
     stopVideoSubtitleOverlay();
@@ -2216,7 +2411,7 @@ window.SVStopSubtitles = () => {
 
 window.addEventListener("pagehide", () => {
     state.pageHidden = true;
-    for (const key of ["streamController", "episodeController", "progressController", "subtitleController"]) {
+    for (const key of ["streamController", "episodeController", "progressController", "subtitleController", "subtitleSearchController"]) {
         state[key]?.abort();
     }
     closeDownloadPicker();

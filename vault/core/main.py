@@ -524,12 +524,30 @@ async def media_detail_page(tmdb_id: str, request: Request, db: Session = Depend
     if not user:
         return RedirectResponse("/login")
     media_type = request.query_params.get("type", "movie")
+    downloaded_movie = None
+    if tmdb_id == "downloaded":
+        path = request.query_params.get("path", "")
+        if not path or len(path) > 2048:
+            raise HTTPException(404, "Downloaded movie not found")
+        downloaded_movie = await downloads.downloaded_movie_entry(path)
+        tmdb_id = str(downloaded_movie.get("tmdb_id") or "")
+        media_type = "movie"
+    elif media_type == "movie" and (path := request.query_params.get("download")) and len(path) <= 2048:
+        try:
+            candidate = await downloads.downloaded_movie_entry(path)
+        except HTTPException as error:
+            if error.status_code not in (404, 409):
+                raise
+        else:
+            if str(candidate.get("tmdb_id")) == tmdb_id:
+                downloaded_movie = candidate
     return templates.TemplateResponse(request, "media_detail.html", {
         "request": request,
         "username": username,
         "is_admin": user.is_admin,
         "tmdb_id": tmdb_id,
         "media_type": media_type,
+        "downloaded_movie": downloaded_movie,
     })
 
 @app.post("/logout")

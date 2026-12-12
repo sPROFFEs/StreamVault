@@ -102,14 +102,12 @@ def test_download_ui_blocks_duplicate_submissions_and_hides_terminal_jobs():
     assert '"pending", "connecting", "downloading"' in manager_script
 
 
-def test_media_detail_prefers_matching_local_source():
+def test_media_detail_wires_downloaded_sources_to_the_local_player():
     script = (PROJECT_ROOT / "assets/js/media_detail.js").read_text()
     downloads_script = (PROJECT_ROOT / "assets/js/download-manager.js").read_text()
     nginx = (PROJECT_ROOT / "nginx.conf").read_text()
 
     assert "findLocalSource" in script
-    assert "update(0, [localSource])" in script
-    assert "update(1, sources)" in script and "update(2, sources)" in script
     assert 'source.type === "local"' in script
     assert "SVLocalPlayback.open" in script
     assert "embedded-subtitle" in (PROJECT_ROOT / "core/routers/downloads.py").read_text()

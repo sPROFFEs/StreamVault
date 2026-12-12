@@ -18,11 +18,13 @@
             group: "Sincronización de subtítulos", title: "Sincronización", reset: "Restablecer",
             earlier: "Adelantar subtítulos 0,25 segundos", later: "Retrasar subtítulos 0,25 segundos",
             resetLabel: "Restablecer sincronización de subtítulos", step: "0,25 s",
+            auto: "Sincronizar automáticamente",
             hint: "−: aparecen antes · +: aparecen después"
         } : {
             group: "Subtitle synchronization", title: "Synchronization", reset: "Reset",
             earlier: "Show subtitles 0.25 seconds earlier", later: "Show subtitles 0.25 seconds later",
             resetLabel: "Reset subtitle timing", step: "0.25 s",
+            auto: "Auto-sync",
             hint: "−: show earlier · +: show later"
         };
         const element = document.createElement("div");
@@ -30,10 +32,12 @@
         element.setAttribute("role", "group");
         element.setAttribute("aria-label", labels.group);
         element.innerHTML = `<div class="subtitle-sync__heading"><strong>${labels.title}</strong><span data-subtitle-delay aria-live="polite" aria-atomic="true"></span></div>
-            <div class="subtitle-sync__buttons"><button type="button" data-subtitle-earlier aria-label="${labels.earlier}">−${labels.step}</button><button type="button" data-subtitle-reset aria-label="${labels.resetLabel}">${labels.reset}</button><button type="button" data-subtitle-later aria-label="${labels.later}">+${labels.step}</button></div>
-            <small class="subtitle-sync__hint">${labels.hint}</small>`;
+            <div class="subtitle-sync__buttons"><button type="button" data-subtitle-earlier aria-label="${labels.earlier}">−${labels.step}</button><button type="button" data-subtitle-reset aria-label="${labels.resetLabel}">${labels.reset}</button><button type="button" data-subtitle-later aria-label="${labels.later}">+${labels.step}</button><button type="button" data-subtitle-auto hidden style="grid-column:1/-1">${labels.auto}</button></div>
+            <small class="subtitle-sync__hint" role="status">${labels.hint}</small>`;
         const earlier = element.querySelector('[data-subtitle-earlier]');
         const later = element.querySelector('[data-subtitle-later]');
+        const auto = element.querySelector('[data-subtitle-auto]');
+        const hint = element.querySelector('.subtitle-sync__hint');
         function update() {
             const controller = getController();
             element.hidden = !controller?.isActive();
@@ -42,6 +46,10 @@
             element.querySelector('[data-subtitle-delay]').textContent = `${delay < 0 ? '−' : delay > 0 ? '+' : ''}${value} s`;
             earlier.disabled = delay <= -120;
             later.disabled = delay >= 120;
+            auto.hidden = !controller?.canAutoSync?.();
+            auto.setAttribute('aria-disabled', String(Boolean(controller?.isAutoSyncing?.())));
+            const message = controller?.autoSyncStatus?.() || labels.hint;
+            if (hint.textContent !== message) hint.textContent = message;
         }
         function change(delta) {
             const controller = getController();
@@ -52,6 +60,7 @@
         }
         earlier.onclick = () => change(-.25);
         later.onclick = () => change(.25);
+        auto.onclick = () => { if (auto.getAttribute('aria-disabled') === 'false') getController()?.autoSync?.(); };
         element.querySelector('[data-subtitle-reset]').onclick = () => change(null);
         update();
         return {element, update};

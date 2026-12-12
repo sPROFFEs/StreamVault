@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 from threading import Lock
 import time
@@ -300,6 +301,16 @@ class TMDBService:
     def get_movie_details(self, tmdb_id, language="en-US"):
         return self._metadata(self._media_path("movie", tmdb_id),
                               {"language": self._language(language), "append_to_response": "credits,videos"})
+
+    def find_movie_by_imdb(self, imdb_id, language="en-US"):
+        if not imdb_id or not re.fullmatch(r"tt[0-9]{7,12}", imdb_id):
+            return None
+        data = self._metadata(f"/find/{imdb_id}",
+                              {"external_source": "imdb_id", "language": self._language(language)})
+        results = (data or {}).get("movie_results", [])
+        if len(results) == 1 and results[0].get("id"):
+            return results[0]
+        return None
 
     def get_tv_details(self, tmdb_id, language="en-US"):
         return self._metadata(self._media_path("tv", tmdb_id),

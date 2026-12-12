@@ -30,6 +30,68 @@ def test_local_files_support_byte_ranges(client, tmp_path):
     assert response.headers["content-range"] == "bytes 3-6/10"
 
 
+def test_downloaded_movie_metadata_matches_original_title_and_nearby_release_year(client, tmp_path, monkeypatch):
+    filename = "The.Fixture.2023.1080p.mkv"
+    (tmp_path / filename).write_bytes(b"fixture")
+    result = {"id": 13, "title": "La película", "original_title": "The Fixture",
+              "release_date": "2024-01-02", "poster_path": "/fixture.jpg"}
+    from services.tmdb_service import tmdb_service
+    monkeypatch.setattr(tmdb_service, "search_movie", Mock(return_value=[result]))
+    monkeypatch.setattr(tmdb_service, "get_movie_details", Mock(return_value=result))
+    response = client.get("/api/downloads/files/catalog-metadata", params={"path": filename, "lang": "es-ES"})
+    assert response.status_code == 200
+    assert response.json() == result
+    assert client.get("/api/downloads/files/catalog-metadata", params={"path": "../bad.mkv"}).status_code == 403
+
+
+def test_downloaded_movie_metadata_can_use_an_explicit_imdb_id(client, tmp_path, monkeypatch):
+    filename = "Unknown.Release.[imdb-tt1234567].1080p.mkv"
+    (tmp_path / filename).write_bytes(b"fixture")
+    result = {"id": 13, "title": "The Fixture", "poster_path": "/fixture.jpg"}
+    from services.tmdb_service import tmdb_service
+    find = Mock(return_value={"movie_results": [result], "tv_results": [{"id": 27}]})
+    monkeypatch.setattr(tmdb_service, "_metadata", find)
+    monkeypatch.setattr(tmdb_service, "get_movie_details", Mock(return_value=result))
+    monkeypatch.setattr(tmdb_service, "search_movie", Mock(side_effect=AssertionError("Already identified")))
+    response = client.get("/api/downloads/files/catalog-metadata", params={"path": filename})
+    assert response.status_code == 200
+    assert response.json() == result
+    assert find.call_args.args[0] == "/find/tt1234567"
+    assert find.call_args.args[1]["external_source"] == "imdb_id"
+
+
+def test_downloaded_movie_detail_without_a_tmdb_id(regression_client, tmp_path, monkeypatch):
+    import auth
+
+    filename = "Unknown film #1.mkv"
+    monkeypatch.setattr(downloads.settings, "DOWNLOADS_ROOT", str(tmp_path))
+    (tmp_path / filename).write_bytes(b"fixture")
+    response = regression_client.get("/media/downloaded", params={"path": filename})
+    assert response.status_code == 303
+    regression_client.cookies.set("access_token", auth.create_access_token({"sub": "baseline-viewer"}))
+    response = regression_client.get("/media/downloaded", params={"path": filename})
+    assert response.status_code == 200
+    assert "player-container" in response.text
+    assert '"relative_path": "Unknown film #1.mkv"' in response.text
+    assert regression_client.get("/media/downloaded", params={"path": "../bad.mkv"}).status_code == 403
+
+
+def test_identified_download_detail_only_uses_matching_existing_copy(regression_client, tmp_path, monkeypatch):
+    import auth
+
+    filename = "Same Film [tmdb-27].mkv"
+    monkeypatch.setattr(downloads.settings, "DOWNLOADS_ROOT", str(tmp_path))
+    file = tmp_path / filename
+    file.write_bytes(b"fixture")
+    regression_client.cookies.set("access_token", auth.create_access_token({"sub": "baseline-viewer"}))
+    params = {"download": filename, "type": "movie"}
+    assert '"tmdb_id": 27' in regression_client.get("/media/27", params=params).text
+    assert "window.MEDIA_DOWNLOAD = null" in regression_client.get("/media/13", params=params).text
+    file.unlink()
+    response = regression_client.get("/media/27", params=params)
+    assert response.status_code == 200 and "window.MEDIA_DOWNLOAD = null" in response.text
+
+
 def test_proxy_can_send_local_file_after_authorization_without_python_copy(client, tmp_path, monkeypatch):
     monkeypatch.setattr(downloads.settings, 'MEDIA_ACCEL_REDIRECT', True)
     folder = tmp_path / 'A series'

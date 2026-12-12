@@ -163,6 +163,7 @@
         window.APP_LANG   = "{{ lang }}";
         window.MEDIA_TMDB_ID = "{{ tmdb_id }}";
         window.MEDIA_TYPE    = "{{ media_type }}";
+        window.MEDIA_DOWNLOAD = {{ downloaded_movie | default(none) | tojson }};
         window.PLAYBACK_LIBRARY_URLS = {
             Hls: "https://cdn.jsdelivr.net/npm/hls.js@1.6.16/dist/hls.min.js",
             WebTorrent: "https://cdn.jsdelivr.net/npm/webtorrent@3.0.21/dist/webtorrent.min.js",
@@ -172,8 +173,8 @@
     <script defer src="/assets/js/offline-store.js?v=20261202-3"></script>
     <script defer src="/assets/js/offline-ui.js?v=20261202-3"></script>
     <script defer src="/assets/js/local-player.js?v=20261122-2"></script>
-    <script defer src="/assets/js/custom-player.js?v=20261202-2"></script>
+    <script defer src="/assets/js/custom-player.js?v=20261212-1"></script>
     <script defer src="/assets/js/playback-history.js?v=20261127-1"></script>
-    <script defer src="/assets/js/media_detail.js?v=20261202-3"></script>
+    <script defer src="/assets/js/media_detail.js?v=20261212-2"></script>
 </body>
 </html>
