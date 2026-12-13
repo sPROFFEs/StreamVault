@@ -281,6 +281,24 @@ def test_playback_falls_back_when_next_source_arrives_after_a_failure(discovery_
         expect(page.locator('#player-container iframe')).to_have_attribute('src', '/embed-fallback')
 
 
+def test_stalled_local_episode_stays_on_its_source(discovery_page):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/downloads/files/match'] = {'match': {
+        'url': '/fixtures/file.mp4', 'relative_path': 'Show.S01E01.mkv', 'duration_seconds': 100}}
+    ui.payloads['/api/stream/resolve/7'] = [{'type': 'embed', 'source': 'Alternate server', 'url': '/embed-fallback'}]
+    page.goto('https://streamvault.test/media/7?type=tv')
+    expect(page.locator('#source-list')).to_contain_text('Alternate server')
+    page.evaluate("""() => {
+      SVLocalPlayback.open = async () => {
+        throw Object.assign(new Error('Video stopped buffering'), {code: 'PLAYBACK_STALLED'});
+      };
+    }""")
+    page.locator('#play-button').click()
+    expect(page.locator('#media-video')).to_have_count(1)
+    expect(page.locator('#player-container iframe')).to_have_count(0)
+    expect(page.locator('#detail-status')).to_have_text('Video stopped buffering')
+
+
 @pytest.mark.parametrize('missing', ['Notification', 'EventSource', 'notification-permission'])
 def test_detail_loads_without_optional_webview_notification_apis(discovery_page, missing):
     ui, page = discovery_page, discovery_page.page

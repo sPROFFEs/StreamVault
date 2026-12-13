@@ -609,6 +609,40 @@ def test_live_playback_defers_cache_encoding_until_stream_closes(tmp_path, monke
     asyncio.run(scenario())
 
 
+def test_abandoned_video_transcode_does_not_start_a_background_encode(tmp_path, monkeypatch):
+    async def scenario():
+        (tmp_path / "Show.S01E02.mkv").write_bytes(b"video")
+        monkeypatch.setattr(downloads.settings, "DOWNLOADS_ROOT", str(tmp_path))
+        monkeypatch.setattr(downloads.settings, "MEDIA_STORAGE_PATH", str(tmp_path / "cache"))
+        monkeypatch.setattr(downloads, "_probe_media_tracks", lambda _: {"audio": [], "video_codec": "hevc"})
+        monkeypatch.setattr(downloads.shutil, "which", lambda _: "ffmpeg")
+        monkeypatch.setattr(downloads, "_live_remux_slots", asyncio.Semaphore(1))
+        schedule_cache = Mock()
+        monkeypatch.setattr(downloads, "_ensure_background_remux", schedule_cache)
+        process = SimpleNamespace(returncode=0, stdout=SimpleNamespace(
+            read=AsyncMock(return_value=bytes(4 * 1024**2))), communicate=AsyncMock())
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+        response = await downloads.remux_downloaded_media("Show.S01E02.mkv", start=0)
+        await anext(response.body_iterator)
+        await response.body_iterator.aclose()
+        schedule_cache.assert_not_called()
+        assert downloads.playback_activity()["live_conversions"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_software_playback_limits_work_before_tone_mapping():
+    tracks = {"video_codec": "hevc", "video_width": 3840, "video_height": 2160,
+              "video_fps": 60, "video_color_transfer": "smpte2084", "audio": []}
+    args = downloads._encoding_args(tracks, "0:a:0?", live=True)
+    filters = args[args.index("-vf") + 1]
+    assert filters.startswith("fps=30,scale=1280:720")
+    assert "tonemap=" in filters
+    assert args[args.index("-threads:v") + 1] == "2"
+    assert "-vf" not in downloads._encoding_args({**tracks, "video_codec": "h264",
+        "video_color_transfer": "bt709", "video_pixel_format": "yuv420p"}, "0:a:0?", live=True)
+
+
 def test_new_playback_stops_existing_background_encoder(tmp_path, monkeypatch):
     async def scenario():
         (tmp_path / "video.mkv").write_bytes(b"video")

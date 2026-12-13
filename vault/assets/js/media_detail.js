@@ -137,6 +137,7 @@ const state = {
     autoSourceFailover: true,
     downloadSubmitting: false,
     activeLocalSource: null,
+    localPlaybackIssue: null,
     localAudioTrack: null,
     remoteSubtitles: [],
     localSubtitles: [],
@@ -560,7 +561,7 @@ async function autoLoadStreams() {
     const publishSources = (sources) => {
         renderSourceChoices(sources);
         updateDeviceDownloadButton();
-        el.detailStatus.textContent = T.sourcesFound(sources.length);
+        el.detailStatus.textContent = state.localPlaybackIssue || T.sourcesFound(sources.length);
         if (state._playPending) {
             state._playPending = false;
             playCurrentItem();
@@ -983,6 +984,11 @@ async function loadLocalSource(source, selectedStreamIndex) {
         onOffset: (offset) => { state.localPlaybackOffset = offset; },
         onError(error) {
             if (!video.isConnected || state.activeLocalSource !== source) return;
+            if (error.code === "PLAYBACK_STALLED" || error.code === "PLAYBACK_BUSY") {
+                state.localPlaybackIssue = error.message;
+                el.detailStatus.textContent = error.message;
+                return;
+            }
             tryNextSource();
             if (video.isConnected && state.pendingFailover === null) showToast(T.sourceLoadError, error.message, "error");
         },
@@ -1021,8 +1027,8 @@ async function loadLocalSource(source, selectedStreamIndex) {
         }).join("");
     }
     attachProgressTracking(video, source.duration_seconds, () => Number(video.dataset.playbackOffset || 0));
+    video.addEventListener("playing", () => void maybeAutoActivateSubtitle());
     try {
-        void maybeAutoActivateSubtitle();
         await window.SVLocalPlayback.open(video, source, {
             ...playbackOptions, start: resumeAt,
         });
@@ -1129,8 +1135,9 @@ function markPlaybackRecovered(attempt = state.sourceAttempt) {
     const source = state.playingSource;
     if (attempt !== state.sourceAttempt || !source) return;
     state.failedSources.delete(source.url);
-    if (state.pendingFailover !== attempt) return;
+    if (state.pendingFailover !== attempt && !state.localPlaybackIssue) return;
     state.pendingFailover = null;
+    state.localPlaybackIssue = null;
     if (el.detailStatus) el.detailStatus.textContent = T.sourcesFound(state.streams.length);
 }
 
@@ -1946,6 +1953,8 @@ function syncSubtitleSelection() {
 async function maybeAutoActivateSubtitle() {
     if (state.subtitleAutoActivated || state.subtitleController || state.activeSubtitleKey ||
         !el.playerContainer.querySelector("video, iframe")) return;
+    const video = el.playerContainer.querySelector("video");
+    if (state.activeLocalSource && video && (video.paused || video.readyState < 3)) return;
     const prefLang = state.subtitleLangPref;
     if (!prefLang) return;
     const normalizeLanguage = value => {
@@ -2344,6 +2353,7 @@ function destroyPlayer({keepFullscreen = false} = {}) {
     if (state.wtClient) { try { state.wtClient.destroy(); } catch (_) {} state.wtClient = null; }
     el.torrentStatus.hidden = true;
     state.activeLocalSource = null;
+    state.localPlaybackIssue = null;
     state.localAudioTrack = null;
     state.localPlaybackOffset = 0;
     state.activeSubtitleKey = null;

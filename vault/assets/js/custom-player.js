@@ -293,7 +293,10 @@
             if (Date.now() - lastProgressTime >= 1500) checkStall();
         }));
         listen(video, "seeking", () => setStatus("buffering"));
-        ["canplay", "seeked"].forEach(name => listen(video, name, () => setStatus("")));
+        ["canplay", "seeked"].forEach(name => listen(video, name, () => {
+            const managed = video._playbackRequest;
+            if (!managed || video.paused && !managed.starting && !managed.failed) setStatus("");
+        }));
         listen(video, "error", () => setStatus("error"));
         listen(video, "loadstart", () => setStatus("buffering"));
         function checkStall() {
@@ -353,7 +356,8 @@
                 if (video.paused || video.ended) await video.play();
                 else video.pause();
             } catch (error) {
-                if (!destroyed) setStatus(error.name === "NotAllowedError" ? "blocked" : "error");
+                if (!destroyed) setStatus(error.name === "NotAllowedError" ? "blocked" : "error",
+                    error.code === "PLAYBACK_BUSY" || error.code === "PLAYBACK_STALLED" ? error.message : undefined);
             }
         }
         playBtn.onclick = togglePlay;

@@ -38,7 +38,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from services.download_service import DownloadService
-from services.video_encoding import HDR_TRANSFERS, LIVE_DOWNSCALE, SDR_COLOR_ARGS, hardware_h264, sdr_tonemap_filter
+from services.video_encoding import HDR_TRANSFERS, SDR_COLOR_ARGS, hardware_h264, sdr_tonemap_filter
 from services.torrent_service import torrent_service
 from services.download_client import downloader_client
 from services.download_identity import DownloadIdentity
@@ -632,7 +632,7 @@ def _media_probe_lock(identity):
 
 
 _media_probe_slots = threading.BoundedSemaphore(4)
-_MEDIA_PROBE_VERSION = 2
+_MEDIA_PROBE_VERSION = 3
 
 
 @lru_cache(maxsize=256)
@@ -684,6 +684,10 @@ def _cached_media_tracks(media_path: str, size: int, mtime_ns: int, ctime_ns: in
             tracks["video_pixel_format"] = stream.get("pix_fmt", "")
             tracks["video_width"] = stream.get("width", 0)
             tracks["video_height"] = stream.get("height", 0)
+            try:
+                tracks["video_fps"] = float(Fraction(stream.get("avg_frame_rate") or "0"))
+            except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+                tracks["video_fps"] = 0
             tracks["video_tag"] = stream.get("codec_tag_string", "")
             for field in ('color_transfer', 'color_primaries', 'color_space'):
                 tracks[f'video_{field}'] = stream.get(field)
@@ -1174,8 +1178,11 @@ async def remux_downloaded_media(
             if not _active_live_remuxes:
                 _live_remux_finished.set()
             _live_remux_slots.release()
+        # A skipped or stalled software transcode must not immediately launch
+        # another full encode. Only cheap stream copies can warm a partial view.
+        copied_video = hevc or _browser_h264(tracks)
         if (process is not None and not conversion_failed and not cached.is_file()
-                and (completed or bytes_sent >= 4 * 1024**2)):
+                and (completed or copied_video and bytes_sent >= 4 * 1024**2)):
             _ensure_background_remux(media_path, audio_map, cached, hevc)
 
     # A cache build started after a previous viewing must yield to this one.
@@ -1194,7 +1201,7 @@ async def remux_downloaded_media(
         nonlocal process, bytes_sent, completed, conversion_failed
         async def launch(input_options, encoding):
             return await asyncio.create_subprocess_exec(
-                "ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "2", "-threads", "4",
+                "ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1", "-threads", "2",
                 *input_options, *input_seek_args, "-i", str(media_path), *output_seek_args,
                 "-map", "0:v:0", "-map", audio_map,
                 *encoding,
@@ -1298,16 +1305,20 @@ def _encoding_args(tracks: dict, audio_map: str, *, live: bool = False, hevc: bo
     copy_video = hevc or _browser_h264(tracks)
     video = ["-c:v", "copy"] if copy_video else [
         "-c:v", "libx264", "-preset", "superfast" if live else "veryfast",
-        "-crf", "23", "-pix_fmt", "yuv420p", "-threads:v", "4" if live else "2",
+        "-crf", "23", "-pix_fmt", "yuv420p", "-threads:v", "2",
     ]
     if hevc:
         video += ["-tag:v", "hvc1"]
     if not copy_video:
         filters = []
         if live:
-            video += ["-tune", "zerolatency", "-maxrate", "6M", "-bufsize", "6M"]
-            if _needs_live_downscale(tracks):
-                filters.append(LIVE_DOWNSCALE)
+            video += ["-tune", "zerolatency", "-maxrate", "4M", "-bufsize", "4M"]
+            if tracks.get("video_fps", 0) > 30:
+                filters.append("fps=30")
+            height = settings.VIDEO_SOFTWARE_MAX_HEIGHT
+            width = (height * 16 // 9) & ~1
+            if tracks.get("video_width", 0) > width or tracks.get("video_height", 0) > height:
+                filters.append(f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2")
         if tonemap := sdr_tonemap_filter(tracks):
             filters.append(tonemap + ',format=yuv420p')
             video.extend(SDR_COLOR_ARGS)
@@ -1391,7 +1402,7 @@ async def _build_remux_cache(media_path: Path, audio_map: str, cached: Path, hev
         tracks = await asyncio.to_thread(_probe_media_tracks, media_path)
         priority = ["nice", "-n", "10"] if shutil.which("nice") else []
         process = await asyncio.create_subprocess_exec(
-                *priority, "ffmpeg", "-nostdin", "-y", "-v", "error", "-threads", "2",
+                *priority, "ffmpeg", "-nostdin", "-y", "-v", "error", "-filter_threads", "1", "-threads", "2",
                 "-i", str(media_path),
                 "-map", "0:v:0", "-map", audio_map,
                 *_encoding_args(tracks, audio_map, hevc=hevc),

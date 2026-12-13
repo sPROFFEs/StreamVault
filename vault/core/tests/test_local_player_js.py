@@ -177,7 +177,7 @@ __SCRIPT__
     assert result.returncode == 0, result.stderr
 
 
-def test_stalled_playback_reconnects_at_same_position_and_pause_cancels_watchdog():
+def test_stalled_file_reconnects_at_same_position_and_pause_cancels_watchdog():
     script = (ASSETS / 'local-player.js').read_text()
     probe = r"""
 const assert = require('node:assert/strict');
@@ -194,7 +194,7 @@ class Video extends EventTarget {
 }
 const video = new Video();
 global.fetch = async url => {requests.push(url); return {ok: true, json: async () => ({
-  mode: 'stream', offset: Number(new URL(url, 'https://example.test').searchParams.get('start')),
+  mode: 'file', offset: 0,
   url: '/stream', duration_seconds: 300,
 })};};
 function fire(ms) {
@@ -206,7 +206,10 @@ __SCRIPT__
 (async () => {
   await SVLocalPlayback.open(video, {relative_path: 'video.mkv'}, {start: 30});
   video.dispatchEvent(new Event('loadedmetadata'));
-  video.currentTime = 12;
+  video.dispatchEvent(new Event('seeked'));
+  video.dispatchEvent(new Event('playing'));
+  video.currentTime = 42;
+  video.dispatchEvent(new Event('timeupdate'));
   video.dispatchEvent(new Event('waiting'));
   video.pause();
   assert.ok(![...timers.values()].some(item => item.ms === 15000));
@@ -219,6 +222,46 @@ __SCRIPT__
   assert.equal(timers.size, 0);
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """.replace('__SCRIPT__', script).replace('SVLocalPlayback.', 'window.SVLocalPlayback.')
+    result = subprocess.run(['node', '-e', probe], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_unresponsive_conversion_is_released_and_retry_preserves_position():
+    script = (ASSETS / 'local-player.js').read_text()
+    probe = r"""
+const assert = require('node:assert/strict');
+global.window = {};
+const timers = new Map(), requests = [], errors = [];
+let timerId = 0;
+global.setTimeout = (fn, ms) => { timers.set(++timerId, {fn, ms}); return timerId; };
+global.clearTimeout = id => timers.delete(id);
+class Video extends EventTarget {
+  dataset = {}; currentTime = 0; readyState = 0; paused = true; ended = false;
+  pause() { this.paused = true; }
+  load() {}
+  removeAttribute(name) { if (name === 'src') delete this.src; }
+}
+global.fetch = async url => {
+    requests.push(new URL(url, 'https://example.test').searchParams.get('start'));
+    return {ok: true, json: async () => ({mode: 'stream', offset: 36, duration_seconds: 100, url: '/stream'})};
+};
+__SCRIPT__
+(async () => {
+    const video = new Video();
+    const player = window.SVLocalPlayback;
+    await player.open(video, {relative_path: 'Show.S01E02.mkv'}, {start: 36, onError: e => errors.push(e.code)});
+    const [id, watchdog] = [...timers].find(([id, timer]) => timer.ms === 35000);
+    timers.delete(id); watchdog.fn();
+    assert.deepEqual(errors, ['PLAYBACK_STALLED']);
+    assert.deepEqual(requests, ['36']);
+    assert.equal(video.src, undefined);
+    assert.equal(timers.size, 0);
+    assert.equal(player.currentTime(video), 36);
+    await player.retry(video);
+    assert.deepEqual(requests, ['36', '36']);
+    player.close(video);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""".replace('__SCRIPT__', script)
     result = subprocess.run(['node', '-e', probe], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 

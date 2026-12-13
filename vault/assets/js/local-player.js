@@ -43,6 +43,23 @@
         return false;
     }
 
+    function bufferEnd(video) {
+        const time = video.currentTime;
+        const ranges = video.buffered;
+        for (let i = 0; i < (ranges?.length || 0); i++) {
+            if (ranges.start(i) <= time + .1 && ranges.end(i) > time) return ranges.end(i);
+        }
+        return time;
+    }
+
+    function unload(video) {
+        if (video._playbackError) video.removeEventListener("error", video._playbackError);
+        if (video._playbackMetadata) video.removeEventListener("loadedmetadata", video._playbackMetadata);
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+    }
+
     function close(video) {
         video._playbackRequest = null;
         clearTimeout(video._playbackBufferTimer);
@@ -51,11 +68,7 @@
         clearTimeout(video._playbackRetryTimer);
         clearTimeout(video._playbackStallTimer);
         video._playbackRetryTimer = video._playbackStallTimer = null;
-        if (video._playbackError) video.removeEventListener("error", video._playbackError);
-        if (video._playbackMetadata) video.removeEventListener("loadedmetadata", video._playbackMetadata);
-        video.pause();
-        video.removeAttribute("src");
-        video.load();
+        unload(video);
         video.dataset.playbackOffset = "0";
         delete video.dataset.playbackDuration;
         delete video.dataset.playbackMode;
@@ -75,10 +88,15 @@
             audio, start: position, onOffset, onError, retry: retryCount, autoplay: play, allowHEVC: request.allowHEVC,
         });
         request.restart = () => restart(currentTime(video), 0, true);
-        function markFailed(error) {
+        function markFailed(error, stopStream = false) {
             request.failed = true;
             request.starting = false;
             request.pendingPosition = request.lastPosition;
+            if (stopStream) {
+                clearTimeout(video._playbackBufferTimer);
+                controller.abort();
+                unload(video);
+            }
             video._svSetStatus?.("error", error.message);
             positionChanged(video);
         }
@@ -105,11 +123,21 @@
             } else {
                 const endpoint = source.playback_url || "/api/downloads/files/playback";
                 response = await fetch(`${endpoint}?${params}`, {signal: controller.signal});
+                if (response.status === 503 || response.status === 429) {
+                    const error = new Error(window.APP_LANG === "es"
+                        ? "El servidor está ocupado. Pulsa Reproducir para reintentar."
+                        : "The server is busy. Press Play to retry.");
+                    error.code = "PLAYBACK_BUSY";
+                    throw error;
+                }
                 playback = await response.json();
             }
         } catch (error) {
             if (video._playbackRequest !== request || error.name === "AbortError" && !timedOut) return;
-            if (timedOut) error = new Error(window.APP_LANG === "es" ? "El servidor tardó demasiado en preparar el vídeo." : "Video preparation timed out.");
+            if (timedOut) {
+                error = new Error(window.APP_LANG === "es" ? "El servidor tardó demasiado en preparar el vídeo." : "Video preparation timed out.");
+                error.code = "PLAYBACK_STALLED";
+            }
             markFailed(error);
             throw error;
         } finally {
@@ -147,7 +175,7 @@
             }
             // Live conversions arrive in fragments. Starting at the first one
             // leaves no reserve for encoding or network jitter.
-            const deadline = Date.now() + 4000;
+            const deadline = Date.now() + 8000;
             const remaining = Number(playback.duration_seconds || 0) - start;
             const target = remaining > 0 ? Math.min(2.5, Math.max(0, remaining - 0.25)) : 2.5;
             const startBuffered = () => {
@@ -159,14 +187,12 @@
                     positionChanged(video);
                     return;
                 }
-                let ahead = 0;
-                for (let i = 0; i < (video.buffered?.length || 0); i++) {
-                    if (video.buffered.start(i) <= video.currentTime + 0.1 && video.buffered.end(i) > video.currentTime) {
-                        ahead = video.buffered.end(i) - video.currentTime;
-                        break;
-                    }
-                }
-                if (!isStreaming || !video.buffered || ahead >= target || Date.now() >= deadline) {
+                const ahead = bufferEnd(video) - video.currentTime;
+                // A browser can stop fetching while it already has playable
+                // frames. Waiting for more data in NETWORK_IDLE blocks startup.
+                const canStart = video.readyState >= 3 &&
+                    (video.networkState === 1 || ahead === 0 && Date.now() >= deadline);
+                if (!isStreaming || !video.buffered || ahead >= target || canStart) {
                     request.starting = false;
                     video.play().catch(error => {
                         if (video._playbackRequest === request) {
@@ -233,31 +259,48 @@
             request.bufferedSeek = false;
             commitPosition();
         }, {signal});
-        const watchStall = () => {
-            if (video.paused || video.ended || video._playbackStallTimer || video._playbackRequest !== request) return;
-            request.autoplay = true;
-            const position = currentTime(video);
-            video._playbackStallTimer = setTimeout(() => {
+        function watchStall(starting = false) {
+            if ((!starting && video.paused) || video.ended || request.failed ||
+                video._playbackStallTimer || video._playbackRequest !== request) return;
+            const idleLimit = isStreaming ? (starting ? 35_000 : 25_000) : 15_000;
+            const deadline = Date.now() + 90_000;
+            let position = currentTime(video);
+            let buffered = bufferEnd(video);
+            function check() {
                 video._playbackStallTimer = null;
-                if (video._playbackRequest === request && !video.paused && !video.ended &&
-                        video.readyState < 3 && currentTime(video) <= position + .1) {
-                    if (request.pendingPosition == null) request.lastPosition = mediaTime(video);
-                    recover(true);
+                if (video._playbackRequest !== request || video.ended || (!starting && video.paused)) return;
+                const nextPosition = currentTime(video);
+                const nextBuffered = bufferEnd(video);
+                const progressing = nextPosition > position + .1 || nextBuffered > buffered + .1;
+                if (isStreaming && progressing && Date.now() < deadline) {
+                    position = nextPosition;
+                    buffered = nextBuffered;
+                    video._playbackStallTimer = setTimeout(check, Math.min(idleLimit, deadline - Date.now()));
+                    return;
                 }
-            }, 15000);
-        };
-        ['waiting', 'stalled'].forEach(name => video.addEventListener(name, watchStall, {signal}));
+                if (request.pendingPosition == null) request.lastPosition = mediaTime(video);
+                if (!isStreaming) {
+                    if (starting || !progressing && video.readyState < 3) recover(true);
+                    return;
+                }
+                const error = new Error(window.APP_LANG === "es"
+                    ? "El vídeo dejó de recibir datos. Pulsa Reproducir para reintentar desde aquí."
+                    : "The video stopped receiving data. Press Play to retry at this position.");
+                error.code = "PLAYBACK_STALLED";
+                markFailed(error, true);
+                onError(error);
+            }
+            video._playbackStallTimer = setTimeout(check, idleLimit);
+        }
+        ['waiting', 'stalled'].forEach(name => video.addEventListener(name, () => watchStall(), {signal}));
         ['playing', 'pause', 'ended'].forEach(name => video.addEventListener(name, () => {
             if (name === 'playing') request.autoplay = true;
             if (name === 'pause' && !request.starting && !video.error) request.autoplay = false;
             if (name !== 'pause' || !request.starting) stopWatchdog();
         }, {signal}));
         video.preload = "auto";
+        watchStall(true);
         video.src = playback.url;
-        video._playbackStallTimer = setTimeout(() => {
-            video._playbackStallTimer = null;
-            if (video._playbackRequest === request && !video.ended) recover(true);
-        }, 15000);
     }
 
     async function seek(video, source, options = {}) {

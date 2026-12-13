@@ -78,16 +78,17 @@ def test_real_video_conversion_and_seekable_cache(tmp_path, monkeypatch, video_a
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg tools required")
-@pytest.mark.parametrize("audio_codec, hardware_fallback", [("ac3", False), ("aac", False), ("ac3", True)])
-def test_live_conversion_produces_decodable_fragments(tmp_path, monkeypatch, audio_codec, hardware_fallback):
+@pytest.mark.parametrize("audio_codec, hardware_fallback, fps", [("ac3", False, 10), ("aac", False, 50), ("ac3", True, 10)])
+def test_live_conversion_produces_decodable_fragments(tmp_path, monkeypatch, audio_codec, hardware_fallback, fps):
     source = tmp_path / 'sample.mkv'
     subprocess.run([
-        'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=2048x1152:rate=10',
+        'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'testsrc2=size=2048x1152:rate={fps}',
         '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '4',
         '-c:v', 'mpeg4', '-threads', '1', '-c:a', audio_codec, str(source),
-    ], check=True, capture_output=True, timeout=15)
+    ], check=True, capture_output=True, timeout=30)
     monkeypatch.setattr(downloads.settings, 'DOWNLOADS_ROOT', str(tmp_path))
     monkeypatch.setattr(downloads.settings, 'MEDIA_STORAGE_PATH', str(tmp_path / 'cache'))
+    monkeypatch.setattr(downloads.settings, 'VIDEO_SOFTWARE_MAX_HEIGHT', 720)
     monkeypatch.setattr(downloads, '_ensure_background_remux', lambda *_: None)
     if hardware_fallback:
         from services.system_monitor import _playback
@@ -100,7 +101,8 @@ def test_live_conversion_produces_decodable_fragments(tmp_path, monkeypatch, aud
     output = tmp_path / 'fragments.mp4'
     output.write_bytes(asyncio.run(stream()))
     tracks = downloads._probe_media_tracks(output)
-    assert (tracks['video_width'], tracks['video_height']) == (1920, 1080)
+    assert (tracks['video_width'], tracks['video_height']) == (1280, 720)
+    assert tracks['video_fps'] == pytest.approx(min(30, fps), abs=.15)
     assert 2.4 <= tracks['duration_seconds'] <= 2.7
     subprocess.run(['ffmpeg', '-v', 'error', '-i', str(output), '-f', 'null', '-'],
                    check=True, capture_output=True, timeout=15)

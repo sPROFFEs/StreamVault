@@ -367,13 +367,17 @@ def test_fatal_hls_errors_offer_bounded_recovery_and_feedback(player_page):
     expect(page.get_by_role("status")).to_contain_text("unavailable")
 
 
-def test_streaming_playback_waits_for_two_and_a_half_seconds_of_reserve(player_page):
+@pytest.mark.parametrize("network_idle", [False, True])
+def test_streaming_playback_waits_for_reserve_while_browser_is_fetching(player_page, network_idle):
     page = player_page
     page.clock.install()
     page.evaluate('''async () => {
         video.load = () => {};
         Object.defineProperty(video, 'src', {set() {}});
         window.bufferedAhead = 2;
+        window.networkState = 2;
+        Object.defineProperty(video, 'networkState', {get: () => networkState});
+        Object.defineProperty(video, 'readyState', {get: () => 3});
         window.fetch = async () => ({ok: true, json: async () => ({
             mode: 'stream', offset: 0, duration_seconds: 100, url: 'https://streamvault.test/fixture.mp4'
         })});
@@ -382,9 +386,35 @@ def test_streaming_playback_waits_for_two_and_a_half_seconds_of_reserve(player_p
         video.dispatchEvent(new Event('loadedmetadata'));
     }''')
     assert page.evaluate('playCalls') == 0
-    page.evaluate('bufferedAhead = 2.5')
+    page.evaluate('networkState = 1' if network_idle else 'bufferedAhead = 2.5')
     page.clock.fast_forward(200)
     assert page.evaluate('playCalls') == 1
+
+
+def test_slow_conversion_keeps_its_request_while_the_buffer_grows(player_page):
+    page = player_page
+    page.clock.install()
+    page.evaluate('''async () => {
+        video.load = () => {};
+        Object.defineProperty(video, 'src', {set() {}});
+        window.bufferedAhead = .5;
+        window.conversionsOpened = 0;
+        window.fetch = async () => {
+            conversionsOpened++;
+            return {ok: true, json: async () => ({mode: 'stream', offset: 0,
+                duration_seconds: 100, url: 'https://streamvault.test/fixture.mp4'})};
+        };
+        Object.defineProperty(video, 'buffered', {get: () => ({length: 1, start: () => 0, end: () => bufferedAhead})});
+        await SVLocalPlayback.open(video, {relative_path: 'Show.S01E02.mkv'});
+        video.dispatchEvent(new Event('loadedmetadata'));
+    }''')
+    for ahead in (0.8, 1.1, 1.8):
+        page.clock.run_for(12_000)
+        assert page.evaluate('[conversionsOpened, playCalls]') == [1, 0]
+        page.evaluate('value => { bufferedAhead = value; video.dispatchEvent(new Event("progress")); }', ahead)
+    page.evaluate('bufferedAhead = 3')
+    page.clock.run_for(250)
+    assert page.evaluate('[conversionsOpened, playCalls]') == [1, 1]
 
 
 def test_timeline_holds_latest_seek_and_pause_while_server_prepares_it(player_page):

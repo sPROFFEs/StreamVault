@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     TORRENT_UPLOAD_RATE_LIMIT: int = Field(64 * 1024, ge=1024)
     MAX_LIVE_REMUXES: int = Field(2, ge=1, le=8)
     VIDEO_ENCODER: Literal["software", "vaapi", "qsv", "nvenc"] = "software"
+    VIDEO_SOFTWARE_MAX_HEIGHT: int = Field(720, ge=360, le=1080)
     VIDEO_RENDER_DEVICE: str = "/dev/dri/renderD128"
     MIN_FREE_DISK_GB: float = Field(2, ge=0, le=1024)
     PLAYBACK_CACHE_RETENTION_HOURS: int = Field(168, ge=1, le=8760)

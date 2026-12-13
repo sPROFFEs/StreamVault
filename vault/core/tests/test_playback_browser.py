@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeout, sync_playwright
 import uvicorn
 
 from routers import downloads
@@ -74,7 +74,16 @@ def test_browser_plays_seeks_and_resumes_uncached_and_cached_video(tmp_path, mon
                     window.source = {relative_path: 'Show.S01E01.mkv', duration_seconds: 40};
                     await SVLocalPlayback.open(document.querySelector('video'), source, {start: 5, audio: 1});
                 }""")
-                page.wait_for_function("document.querySelector('video').currentTime > 1", timeout=15000)
+                try:
+                    page.wait_for_function("document.querySelector('video').currentTime > 1", timeout=15000)
+                except PlaywrightTimeout as error:
+                    state = page.locator("video").evaluate("""video => ({
+                        paused: video.paused, readyState: video.readyState, networkState: video.networkState,
+                        time: video.currentTime, error: video.error?.message, pending: video._playbackRequest?.pendingPosition,
+                        ranges: Array.from({length: video.buffered.length},
+                            (_, i) => [video.buffered.start(i), video.buffered.end(i)]),
+                    })""")
+                    raise AssertionError(f"Video did not start after {len(remux_attempts)} requests: {state}") from error
                 assert len(remux_attempts) >= 2, "A temporary media 503 should recover without a page reload"
                 assert page.evaluate("SVLocalPlayback.currentTime(document.querySelector('video'))") >= 6
                 assert page.locator(".local-playback-timeline").count() == 0
