@@ -100,17 +100,15 @@ class CloudflaredManager:
 
     async def check_ready(self) -> bool:
         """Check edge connectivity, not just whether the child process exists."""
-        self.connected = False
-        if self.is_running():
-            if httpx is not None:
-                try:
-                    async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
-                        response = await client.get("http://127.0.0.1:2000/ready")
-                        self.connected = response.status_code == 200
-                except Exception:
-                    self.connected = True
-            else:
-                self.connected = True
+        connected = False
+        if self.is_running() and httpx is not None:
+            try:
+                async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
+                    response = await client.get("http://127.0.0.1:2000/ready")
+                    connected = response.status_code == 200
+            except httpx.HTTPError:
+                pass  # The worker allows 120s for recovery before restarting.
+        self.connected = connected and self.is_running()
         return self.connected
 
     def load_config(self, include_token: bool = False) -> dict[str, Any]:

@@ -13,16 +13,26 @@
     }
 
     async function drain(key, entry) {
+        let retry = false;
         while (entry.latest) {
             const payload = entry.latest;
             entry.latest = null;
             try {
-                await fetch("/api/library/history", {
+                const response = await fetch("/api/library/history", {
                     method: "POST", headers: {"Content-Type": "application/json"},
                     body: JSON.stringify(payload), keepalive: true,
                     signal: typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(10000) : undefined,
                 });
+                if (!retry && response.status === 503 && response.headers.get("Retry-After") === "1") {
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+                    if (!entry.latest) {
+                        entry.latest = payload;
+                        retry = true;
+                        continue;
+                    }
+                }
             } catch (_) {}
+            retry = false;
         }
         pending.delete(key);
     }

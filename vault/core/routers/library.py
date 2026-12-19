@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 import auth
 import database
-from services.user_library_service import user_library_service
+from services.user_library_service import LibraryBusy, user_library_service
 
 router = APIRouter(prefix="/api/library", tags=["Library"])
 
@@ -135,5 +135,8 @@ def upsert_history(
     if payload.media_type not in {"movie", "tv"}:
         raise HTTPException(status_code=400, detail="media_type invalido")
 
-    user_library_service.upsert_progress(user.username, payload.model_dump())
+    try:
+        user_library_service.upsert_progress(user.username, payload.model_dump())
+    except LibraryBusy as exc:
+        raise HTTPException(status_code=503, detail="Library busy", headers={"Retry-After": "1"}) from exc
     return {"success": True}

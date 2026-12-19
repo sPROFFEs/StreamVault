@@ -324,3 +324,49 @@ def test_health_requires_fresh_connected_snapshot(tmp_path, monkeypatch, enabled
     }))
     monkeypatch.setenv("DATA_ROOT", str(tmp_path))
     assert healthy() is expected
+
+
+def test_worker_renews_idle_snapshot_and_publishes_connection_changes(tmp_path, monkeypatch):
+    from services.cloudflared_worker import TunnelWorker, healthy
+
+    now = [1000.0]
+    monkeypatch.setattr("services.cloudflared_worker.time", SimpleNamespace(
+        time=lambda: now[0], monotonic=lambda: now[0]))
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path))
+    manager = CloudflaredManager(tmp_path, "test-secret", binary=sys.executable)
+    manager.start = AsyncMock()
+    manager.stop = AsyncMock()
+    manager.check_ready = AsyncMock(side_effect=lambda: manager.connected)
+    worker = TunnelWorker(manager)
+    asyncio.run(worker.tick())
+    assert healthy()
+    now[0] += 20
+    asyncio.run(worker.tick())
+    assert healthy()
+    manager.save_config({"enabled": True})
+    manager.process = SimpleNamespace(returncode=None)
+    asyncio.run(worker.tick())
+    assert not healthy()
+    manager.connected = True
+    asyncio.run(worker.tick())
+    assert healthy()
+    for _ in range(12):
+        now[0] += 2
+        asyncio.run(worker.tick())
+        assert healthy()
+    manager.connected = False
+    asyncio.run(worker.tick())
+    assert not healthy()
+    manager.start.assert_awaited_once()
+
+
+def test_metrics_timeout_is_not_a_successful_probe(tmp_path, monkeypatch):
+    import httpx
+
+    manager = CloudflaredManager(tmp_path, "test-secret")
+    manager.process = SimpleNamespace(returncode=None)
+    manager.connected = True
+    client = httpx.AsyncClient(transport=httpx.MockTransport(
+        Mock(side_effect=httpx.ReadTimeout("timeout"))))
+    monkeypatch.setattr("services.cloudflared_service.httpx.AsyncClient", lambda **_: client)
+    assert not asyncio.run(manager.check_ready())

@@ -627,3 +627,19 @@ def test_embed_caption_timing_and_pending_cleanup(player_page):
     assert page.evaluate("state.embedSubtitles") is None
     assert page.evaluate("state.embedOverlayRaf") is None
     assert page.evaluate("state._embedSubKeyHandler") is None
+
+
+def test_progress_retries_busy_once_and_prefers_new_position(player_page):
+    page = player_page
+    page.evaluate("""() => {
+        window.samples = [];
+        window.fetch = async (_, options) => {
+            samples.push(JSON.parse(options.body).progress_seconds);
+            return new Response(null, {status: 503, headers: {'Retry-After': '1'}});
+        };
+        SVPlaybackHistory.send('a', {progress_seconds: 10});
+        SVPlaybackHistory.send('b', {progress_seconds: 20});
+        setTimeout(() => SVPlaybackHistory.send('b', {progress_seconds: 30}), 100);
+    }""")
+    page.wait_for_timeout(2400)
+    assert page.evaluate('samples') == [10, 20, 10, 30, 30]

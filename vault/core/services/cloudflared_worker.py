@@ -23,6 +23,8 @@ class TunnelWorker:
         self._server = None
         self._lock = asyncio.Lock()
         self._disconnected_since = None
+        self._last_publish = None
+        self._published_state = None
 
     def publish_status(self):
         try:
@@ -30,6 +32,8 @@ class TunnelWorker:
             if asyncio.iscoroutine(status_data):
                 return
             _write_json(self.manager.status_path, {**status_data, "updated_at": time.time()})
+            self._last_publish = time.monotonic()
+            self._published_state = (status_data["enabled"], status_data["running"], status_data["connected"])
         except Exception as exc:
             logger.debug("Failed to publish status snapshot: %s", exc)
 
@@ -63,7 +67,10 @@ class TunnelWorker:
             self._active_config = None
             state_changed = True
 
-        if state_changed:
+        # Both Docker and core expire snapshots after 15s, even when idle.
+        state = (config["enabled"], self.manager.is_running(), self.manager.connected)
+        if (state_changed or state != self._published_state or self._last_publish is None
+                or time.monotonic() - self._last_publish >= 6):
             self.publish_status()
 
     async def handle_http_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -264,4 +271,5 @@ if __name__ == "__main__":
     if "--healthcheck" in sys.argv:
         sys.exit(0 if healthy() else 1)
     logging.basicConfig(level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     asyncio.run(main())

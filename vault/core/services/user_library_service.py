@@ -5,6 +5,15 @@ from contextlib import contextmanager
 from typing import Any, Optional
 
 
+class LibraryBusy(Exception):
+    """Playback progress could not acquire the database write lock."""
+
+
+def _is_busy(error):
+    # Mask extended SQLite result codes (e.g. SQLITE_BUSY_SNAPSHOT).
+    return (getattr(error, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 class UserLibraryService:
     def profile_metrics(self, username: str) -> dict:
         """Aggregate existing history; progress positions are NOT watch time."""
@@ -160,7 +169,7 @@ class UserLibraryService:
         return item
 
     def upsert_progress(self, username: str, payload: dict[str, Any]) -> None:
-        with self._connection(username) as connection:
+        with self._connection(username, progress_write=True) as connection:
             # A cached initialized connection may still receive legacy NULL
             # episode keys from an older writer. Replace only this entry's
             # legacy rows, leaving other shows and episodes untouched.
@@ -537,42 +546,50 @@ class UserLibraryService:
         connection.commit()
 
     @contextmanager
-    def _connection(self, username: str):
+    def _connection(self, username: str, *, progress_write: bool = False):
         db_path = self._db_path(username)
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
         if not os.path.isfile(db_path):
             self._initialized_dbs.discard(db_path)
         connection = None
-        last_err = None
         for attempt in range(3):
             try:
-                connection = sqlite3.connect(db_path, timeout=30.0)
+                connection = sqlite3.connect(db_path, timeout=0.5 if progress_write else 30.0)
                 connection.row_factory = sqlite3.Row
                 connection.execute("PRAGMA synchronous=NORMAL")
-                connection.execute("PRAGMA busy_timeout=5000")
+                if not progress_write:
+                    connection.execute("PRAGMA busy_timeout=5000")
                 connection.execute("PRAGMA cache_size=-4096")
                 if db_path not in self._initialized_dbs:
                     self._init_db(connection)
                     self._initialized_dbs.add(db_path)
+                if progress_write:
+                    # Acquire the lock inside the bounded retry loop, before any changes.
+                    connection.execute("BEGIN IMMEDIATE")
                 break
             except sqlite3.OperationalError as err:
                 if connection is not None:
                     connection.close()
                     connection = None
-                last_err = err
+                if progress_write and not _is_busy(err):
+                    raise
+                if attempt == 2:
+                    if progress_write:
+                        raise LibraryBusy from err
+                    raise
                 time.sleep(0.1 * (attempt + 1))
-        else:
-            raise last_err
 
         try:
             yield connection
             connection.commit()
-        except Exception:
+        except Exception as err:
             try:
                 if connection:
                     connection.rollback()
             except Exception:
                 pass
+            if progress_write and _is_busy(err):
+                raise LibraryBusy from err
             raise
         finally:
             try:
