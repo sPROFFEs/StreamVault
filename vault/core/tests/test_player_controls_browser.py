@@ -643,3 +643,56 @@ def test_progress_retries_busy_once_and_prefers_new_position(player_page):
     }""")
     page.wait_for_timeout(2400)
     assert page.evaluate('samples') == [10, 20, 10, 30, 30]
+
+
+def test_rapid_unbuffered_stream_seeks_prepare_only_last_position(player_page):
+    page = player_page
+    page.clock.install()
+    page.evaluate("""async () => {
+        video.load = () => { video.currentTime = 0; };
+        Object.defineProperty(video, 'src', {set() {}});
+        window.starts = [];
+        window.source = {duration_seconds: 300, playback_url: '/peer/playback'};
+        window.fetch = async url => {
+            const start = Number(new URL(url, 'https://node.test').searchParams.get('start'));
+            starts.push(start);
+            return {ok: true, json: async () => ({mode: 'stream', offset: start,
+                duration_seconds: 300, url: '/peer/stream'})};
+        };
+        await SVLocalPlayback.open(video, source);
+        window.jump = () => {
+            const start = SVLocalPlayback.currentTime(video) + 10;
+            void SVLocalPlayback.seek(video, source, {start});
+        };
+        jump(); jump(); jump();
+    }""")
+    assert page.evaluate('SVLocalPlayback.currentTime(video)') == 30
+    page.evaluate('SVLocalPlayback.togglePendingPlay(video)')
+    page.clock.run_for(300)
+    assert page.evaluate('starts') == [0, 30]
+    page.evaluate("video.dispatchEvent(new Event('loadedmetadata'))")
+    assert page.evaluate('playCalls') == 0
+    page.evaluate('jump(); SVLocalPlayback.close(video)')
+    page.clock.run_for(300)
+    assert page.evaluate('starts') == [0, 30]
+
+
+def test_playable_partial_reserve_does_not_wait_until_stream_watchdog(player_page):
+    page = player_page
+    page.clock.install()
+    page.evaluate("""async () => {
+        video.load = () => {};
+        Object.defineProperties(video, {
+            src: {set() {}}, networkState: {get: () => 2}, readyState: {get: () => 3},
+            buffered: {get: () => ({length: 1, start: () => 0, end: () => 2})}
+        });
+        window.fetch = async () => ({ok: true, json: async () => ({
+            mode: 'stream', offset: 0, duration_seconds: 100, url: '/stream'
+        })});
+        await SVLocalPlayback.open(video, {relative_path: 'fixture.mkv'});
+        video.dispatchEvent(new Event('loadedmetadata'));
+    }""")
+    page.clock.run_for(6000)
+    assert page.evaluate('playCalls') == 0
+    page.clock.run_for(2500)
+    assert page.evaluate('playCalls') == 1

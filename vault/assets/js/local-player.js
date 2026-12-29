@@ -75,12 +75,12 @@
     }
 
     async function open(video, source, {
-        audio, start = 0, onOffset = () => {}, onError = () => {}, retry = 0, autoplay = true, allowHEVC = true,
+        audio, start = 0, onOffset = () => {}, onError = () => {}, retry = 0, autoplay = true, allowHEVC = true, streamSeek = false,
     } = {}) {
         const rate = Number(video.playbackRate || video.defaultPlaybackRate || 1);
         close(video);
         video._svSetStatus?.("buffering");
-        const request = {pendingPosition: start, lastPosition: start, starting: true, autoplay, allowHEVC};
+        const request = {pendingPosition: start, lastPosition: start, starting: true, autoplay, allowHEVC, streamSeek};
         video._playbackRequest = request;
         video.dataset.playbackDuration = String(source.duration_seconds || 0);
         positionChanged(video);
@@ -102,6 +102,17 @@
         }
         const controller = new AbortController();
         video._playbackAbort = controller;
+        if (streamSeek) {
+            // Show every skip immediately, but only prepare the final conversion.
+            await new Promise(resolve => {
+                const timer = setTimeout(resolve, 180);
+                controller.signal.addEventListener("abort", () => {
+                    clearTimeout(timer);
+                    resolve();
+                }, {once: true});
+            });
+            if (controller.signal.aborted) return;
+        }
         const params = new URLSearchParams({start: String(Math.max(0, start))});
         if (source.relative_path) params.set("path", source.relative_path);
         if (audio != null) params.set("audio", String(audio));
@@ -176,6 +187,7 @@
             // Live conversions arrive in fragments. Starting at the first one
             // leaves no reserve for encoding or network jitter.
             const deadline = Date.now() + 8000;
+            let lastAhead = 0, lastGrowth = Date.now();
             const remaining = Number(playback.duration_seconds || 0) - start;
             const target = remaining > 0 ? Math.min(2.5, Math.max(0, remaining - 0.25)) : 2.5;
             const startBuffered = () => {
@@ -188,10 +200,15 @@
                     return;
                 }
                 const ahead = bufferEnd(video) - video.currentTime;
-                // A browser can stop fetching while it already has playable
-                // frames. Waiting for more data in NETWORK_IDLE blocks startup.
+                if (ahead > lastAhead + .05) {
+                    lastAhead = ahead;
+                    lastGrowth = Date.now();
+                }
+                // Some browsers keep NETWORK_LOADING even after preloading
+                // has stopped. Use a playable reserve if it has plateaued.
+                const plateau = ahead >= 1.5 && Date.now() - lastGrowth >= 3000;
                 const canStart = video.readyState >= 3 &&
-                    (video.networkState === 1 || ahead === 0 && Date.now() >= deadline);
+                    (video.networkState === 1 || (ahead === 0 || plateau) && Date.now() >= deadline);
                 if (!isStreaming || !video.buffered || ahead >= target || canStart) {
                     request.starting = false;
                     video.play().catch(error => {
@@ -320,7 +337,8 @@
             return;
         }
         const autoplay = request?.starting ? request.autoplay : !video.paused;
-        return open(video, source, {...options, start: target, autoplay, allowHEVC: request?.allowHEVC ?? true});
+        const streamSeek = video.dataset.playbackMode === 'stream' || !!request?.streamSeek;
+        return open(video, source, {...options, start: target, autoplay, streamSeek, allowHEVC: request?.allowHEVC ?? true});
     }
 
     function retry(video) {
