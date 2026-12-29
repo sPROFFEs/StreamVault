@@ -58,8 +58,8 @@ class LibraryIndex:
                     db.execute("PRAGMA user_version=1")
 
     @contextmanager
-    def connect(self):
-        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+    def connect(self, *, timeout=10):
+        with closing(sqlite3.connect(self.path, timeout=timeout)) as db, db:
             yield db
 
     @contextmanager
@@ -293,22 +293,27 @@ class LibraryIndex:
             return [json.loads(row[0]) for row in rows], page, pages, total
 
     def get_tracks(self, relative, size, mtime, ctime, version):
-        with self.connect() as db:
-            row = db.execute("SELECT tracks FROM entries WHERE path=? AND size=? AND mtime=? AND ctime=? "
+        # Access timestamps are advisory. A busy downloader must never force
+        # a second ffprobe or stall playback while it updates the index.
+        with self.connect(timeout=0.05) as db:
+            row = db.execute("SELECT tracks,accessed_at FROM entries WHERE path=? AND size=? AND mtime=? AND ctime=? "
                              "AND probe_version=?", (relative, size, mtime, ctime, version)).fetchone()
-            return json.loads(row[0]) if row and row[0] else None
+            if not row or not row[0]:
+                return None
+            now = time.time()
+            if row[1] is None or row[1] < now - 60:
+                try:
+                    db.execute("UPDATE entries SET accessed_at=? WHERE path=? AND "
+                               "(accessed_at IS NULL OR accessed_at<?)", (now, relative, now - 60))
+                except sqlite3.OperationalError:
+                    logger.debug("Skipping optional playback timestamp", exc_info=True)
+            return json.loads(row[0])
 
     def save_tracks(self, relative, size, mtime, ctime, version, tracks):
-        with self.connect() as db:
+        with self.connect(timeout=0.05) as db:
             db.execute("UPDATE entries SET tracks=?,probe_version=?,accessed_at=? WHERE path=? AND size=? "
                        "AND mtime=? AND ctime=?",
                        (json.dumps(tracks), version, time.time(), relative, size, mtime, ctime))
-
-    def touch(self, relative):
-        with self.connect() as db:
-            now = time.time()
-            db.execute("UPDATE entries SET accessed_at=? WHERE path=? AND "
-                       "(accessed_at IS NULL OR accessed_at<?)", (now, relative, now - 60))
 
 
 def valid_episodes(episodes, kind):

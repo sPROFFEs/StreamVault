@@ -401,3 +401,57 @@ def test_cancelled_upstream_open_releases_proxy_slot(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(routes._proxy(SimpleNamespace(id=1), "/health", Request({"type": "http", "method": "GET", "headers": []})))
     assert routes._proxy_slots._value == before
+
+
+@pytest.mark.parametrize('status', [404, 409, 422, 429, 503, 504, 401])
+@pytest.mark.parametrize('endpoint', ['stream', 'metadata'])
+def test_federation_media_failure_only_disables_revoked_peer(monkeypatch, status, endpoint):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    import httpx
+    from routers import federation as routes
+
+    peer = SimpleNamespace(id=1)
+    response = httpx.Response(status, headers={'Retry-After': '3'}, request=httpx.Request('GET', 'https://node.test'))
+    lease = SimpleNamespace(aclose=AsyncMock())
+    monkeypatch.setattr(federation, 'remote_response', AsyncMock(return_value=(lease, response)))
+    offline = Mock()
+    monkeypatch.setattr(federation, 'mark_offline', offline)
+    before = routes._proxy_slots._value
+    with pytest.raises(HTTPException) as error:
+        if endpoint == 'stream':
+            request = Request({'type': 'http', 'method': 'GET', 'headers': []})
+            asyncio.run(routes._proxy(peer, '/media/id/stream', request))
+        else:
+            asyncio.run(routes._remote_json(peer, '/media/id/metadata'))
+    assert error.value.status_code == (503 if status in {401, 504} else status)
+    if status in {429, 503}:
+        assert error.value.headers['Retry-After'] == '3'
+    assert offline.call_count == int(status == 401)
+    lease.aclose.assert_awaited_once()
+    assert routes._proxy_slots._value == before
+
+
+def test_federated_head_and_range_use_same_hdr_cache(regression_client, federated_library, monkeypatch, tmp_path):
+    from routers import downloads
+
+    client = regression_client
+    _, headers = grant(client)
+    item = next(item for item in client.get("/api/federation/v1/catalog", headers=headers).json()["items"]
+                if item["media_type"] == "tv")
+    monkeypatch.setattr(settings, "MEDIA_STORAGE_PATH", str(tmp_path / "cache"))
+    monkeypatch.setattr(downloads.shutil, "which", lambda _: "ffmpeg")
+    monkeypatch.setattr(downloads, "_probe_media_tracks", lambda _: {"audio": [], "video_color_transfer": "smpte2084"})
+    movie = federated_library / "Show.S01E02.mkv"
+    cached = downloads._remux_cache_path(movie, "0:a:0?", hdr=True)
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(b"already converted")
+    url = f"/api/federation/v1/media/{item['id']}/stream?transport=remux"
+    head = client.head(url, headers=headers)
+    assert head.status_code == 200 and head.content == b""
+    assert head.headers.get("content-length") == str(cached.stat().st_size)
+    part = client.get(url, headers={**headers, "Range": "bytes=0-6"})
+    assert part.status_code == 206 and part.content == b"already"
+    assert head.headers["etag"] == part.headers["etag"]

@@ -582,16 +582,10 @@ async def list_downloaded_files(
 
 
 @router.api_route("/files/stream", methods=["GET", "HEAD"])
-async def stream_downloaded_file(path: str, request: Request = None):
-    try:
-        media_path = resolve_library_path(settings.DOWNLOADS_ROOT, path)
-    except ValueError as exc:
-        raise HTTPException(403, str(exc))
-    if not media_path.is_file():
-        raise HTTPException(404, "Archivo no encontrado")
-    if await asyncio.to_thread(is_incomplete_media, media_path, settings.DOWNLOADS_ROOT):
-        raise HTTPException(409, "Download is not complete yet")
-    return media_file_response(media_path, request)
+def stream_downloaded_file(path: str, request: Request = None):
+    # FastAPI dispatches synchronous routes to the thread pool. Keep path
+    # resolution, marker checks and nginx mapping off the ASGI event loop.
+    return media_file_response(_resolve_playable_path(path), request)
 
 
 def _probe_media_tracks(media_path) -> dict:
@@ -606,7 +600,6 @@ def _probe_media_tracks(media_path) -> dict:
             index = get_index(settings.DOWNLOADS_ROOT)
             persisted = index.get_tracks(relative, *identity[1:], _MEDIA_PROBE_VERSION)
             if persisted is not None:
-                index.touch(relative)
                 return persisted
         except (OSError, sqlite3.Error, ValueError):
             index = None
@@ -768,7 +761,8 @@ async def match_downloaded_media(
     if not match:
         return {"match": None}
     relative = match["relative_path"]
-    media_path = resolve_library_path(settings.DOWNLOADS_ROOT, relative)
+    if path is None:
+        media_path = await asyncio.to_thread(resolve_library_path, settings.DOWNLOADS_ROOT, relative)
     tracks = await asyncio.to_thread(_probe_media_tracks, media_path)
     encoded = quote(relative)
     match["audio_tracks"] = tracks["audio"]
@@ -788,13 +782,17 @@ async def match_downloaded_media(
 
 
 async def _playable_path(path: str) -> Path:
+    return await asyncio.to_thread(_resolve_playable_path, path)
+
+
+def _resolve_playable_path(path: str) -> Path:
     try:
         media_path = resolve_library_path(settings.DOWNLOADS_ROOT, path)
     except ValueError as exc:
         raise HTTPException(403, str(exc))
     if not media_path.is_file():
         raise HTTPException(404, "File not found")
-    if await asyncio.to_thread(is_incomplete_media, media_path, settings.DOWNLOADS_ROOT):
+    if is_incomplete_media(media_path, settings.DOWNLOADS_ROOT):
         raise HTTPException(409, "Download is not complete yet")
     return media_path
 
@@ -947,8 +945,12 @@ async def sync_downloaded_subtitle(request: Request, payload: SubtitleSyncReques
 async def prepare_local_playback(path: str, audio: Optional[int] = None,
                                  start: float = Query(0, ge=0, le=86400), hevc: bool = False):
     """Choose an explicit playback mode so clients never guess from duration."""
-    media_path = await _playable_path(path)
-    tracks = await asyncio.to_thread(_probe_media_tracks, media_path)
+    return await asyncio.to_thread(_playback_descriptor, path, audio, start, hevc)
+
+
+def _playback_descriptor(path, audio, start, hevc):
+    media_path = _resolve_playable_path(path)
+    tracks = _probe_media_tracks(media_path)
     hevc = hevc and bool(tracks.get("hevc"))
     audio_map = _audio_map(tracks, audio)
     primary_audio = tracks["audio"][0] if tracks["audio"] else None
@@ -969,7 +971,7 @@ async def prepare_local_playback(path: str, audio: Optional[int] = None,
             url += f"&audio={audio}"
         if hevc:
             url += "&hevc=true"
-        if not await asyncio.to_thread(touch_cache, cached):
+        if not touch_cache(cached):
             mode, offset = "stream", start
             # Pin the mode even if the cache finishes before the video GET.
             url += f"&start={start}&force_stream=true"
@@ -1094,6 +1096,12 @@ async def _extract_embedded_subtitle(media_path, stream, cached):
             invalidate_path_size(settings.MEDIA_STORAGE_PATH)
 
 
+def live_remux_headers():
+    response = Response(media_type="video/mp4", headers={"Cache-Control": "private, no-store", "Accept-Ranges": "none"})
+    del response.headers["content-length"]  # A live conversion has unknown length.
+    return response
+
+
 @router.api_route("/files/remux", methods=["GET", "HEAD"])
 async def remux_downloaded_media(
     path: str,
@@ -1140,9 +1148,7 @@ async def remux_downloaded_media(
         # should not prevent streaming from the original.
         logger.debug("Playback cache unavailable")
     if request is not None and request.method == 'HEAD':
-        response = Response(media_type='video/mp4', headers={'Cache-Control': 'private, no-store'})
-        del response.headers['content-length']
-        return response
+        return live_remux_headers()
 
     # A transcoder can seek accurately using the input index alone. Stream
     # copy still needs the output cut so earlier packets are not shown at start.

@@ -9,21 +9,18 @@ import secrets
 import time
 from urllib.parse import urlencode
 
+import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 import database
-from config import settings
 from routers.admin import get_current_admin, get_db
 from routers.library import get_current_user
 from routers import downloads, profiles
 from services import federation_service as federation
-from services.media_library import resolve_library_path
 from services.streaming_response import ClosingStreamingResponse
-from services.media_response import media_file_response
 
 router = APIRouter()
 _tasks: set[asyncio.Task] = set()
@@ -233,20 +230,12 @@ async def media_stream(media_id: str, request: Request, audio: int | None = None
                        grant: database.FederationGrant = Depends(media_grant)):
     relative = await _relative(media_id)
     if transport == "remux":
-        if request.method == "HEAD":
-            # Probing a media URL must not launch a full video conversion.
-            path = resolve_library_path(settings.DOWNLOADS_ROOT, relative)
-            tracks = await asyncio.to_thread(downloads._probe_media_tracks, path)
-            audio_map = downloads._audio_map(tracks, audio)
-            cached = downloads._remux_cache_path(path, audio_map)
-            if not force_stream and cached.is_file() and cached.stat().st_size:
-                return FileResponse(cached, media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
-            response = Response(media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
-            del response.headers["content-length"]  # A live conversion has unknown length.
-            return response
-        return await downloads.remux_downloaded_media(relative, audio=audio, start=start, force_stream=force_stream)
-    path = resolve_library_path(settings.DOWNLOADS_ROOT, relative)
-    return media_file_response(path, request)
+        if request.method == "HEAD" and force_stream:
+            return downloads.live_remux_headers()
+        # Delegate HEAD and GET to the same cache and format selection, including HDR.
+        return await downloads.remux_downloaded_media(relative, audio=audio, start=start,
+                                                       force_stream=force_stream, request=request)
+    return await asyncio.to_thread(downloads.stream_downloaded_file, relative, request)
 
 
 @router.get("/api/federation/v1/media/{media_id}/subtitles/{index}")
@@ -297,10 +286,25 @@ def _consumer_media(peer_id, media_id):
     return peer
 
 
+def _check_media_status(response):
+    # These responses describe one resource or temporary load, not a lost
+    # federation grant. Never forward the peer's error body or arbitrary headers.
+    status = response.status_code
+    if status in {404, 409, 422}:
+        raise HTTPException(status, "Remote media or track is unavailable")
+    if status == 429 or 500 <= status < 600:
+        delay = response.headers.get("retry-after", "")
+        seconds = max(1, min(int(delay), 60)) if re.fullmatch(r"[0-9]{1,4}", delay) else 3
+        raise HTTPException(429 if status == 429 else 503, "Remote node temporarily unavailable",
+                            headers={"Retry-After": str(seconds)})
+
+
 async def _remote_json(peer, route, params=None):
     try:
         return await federation.remote_json(peer, route, params=params)
     except Exception as exc:
+        if isinstance(exc, httpx.HTTPStatusError):
+            _check_media_status(exc.response)
         await asyncio.to_thread(federation.mark_offline, peer.id)
         raise HTTPException(503, "Remote node is unavailable or access was revoked") from exc
 
@@ -384,11 +388,10 @@ async def _proxy(peer, route, request, params=None, *, subtitle=False):
                 raise HTTPException(416, "Unsupported byte range")
             headers["Range"] = request.headers["range"]
         client, response = await federation.remote_response(peer, route, params=params, headers=headers, method=request.method)
+        _check_media_status(response)
         if response.headers.get("content-encoding", "identity").lower() != "identity":
             raise ValueError("Compressed media relay is not supported")
         if response.status_code not in {200, 206, 416}:
-            if response.status_code == 404:
-                raise HTTPException(404, "Remote media no longer exists")
             raise ValueError("Remote stream failed")
         content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
         if subtitle:

@@ -707,3 +707,41 @@ def test_queued_background_remux_waits_until_playback_closes(tmp_path, monkeypat
             await asyncio.gather(queued, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+def test_playback_tracks_do_not_wait_for_library_writer(client, tmp_path, monkeypatch):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    movie = tmp_path / "busy.mkv"
+    movie.write_bytes(b"video")
+    index = downloads.get_index(tmp_path)
+    index.sync_paths([movie])
+    probe = Mock(return_value=SimpleNamespace(
+        stdout='{"streams":[{"index":0,"codec_type":"video","codec_name":"h264"}],"format":{"duration":"120"}}'))
+    monkeypatch.setattr(downloads.shutil, "which", lambda _: "ffprobe")
+    monkeypatch.setattr(downloads.subprocess, "run", probe)
+    downloads._probe_media_tracks(movie)
+    downloads._cached_media_tracks.cache_clear()
+    with index.connect() as db:
+        db.execute("UPDATE entries SET accessed_at=?", (time.time() - 120,))
+    with ThreadPoolExecutor(1) as pool:
+        with index.connect() as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            result = pool.submit(downloads._probe_media_tracks, movie)
+            assert result.result(timeout=1)["duration_seconds"] == 120
+    assert probe.call_count == 1
+
+
+def test_native_playback_resolves_disk_paths_off_event_loop(client, tmp_path, monkeypatch):
+    original = downloads.resolve_library_path
+
+    def resolve(*args):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return original(*args)
+
+    monkeypatch.setattr(downloads, 'resolve_library_path', resolve)
+    (tmp_path / 'clip.mp4').write_bytes(b'local')
+    assert client.get('/api/downloads/files/stream?path=clip.mp4').content == b'local'
+    assert asyncio.run(downloads._playable_path('clip.mp4')) == tmp_path / 'clip.mp4'
