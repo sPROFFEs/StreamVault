@@ -130,3 +130,9 @@ def test_sdk_setup_does_not_request_the_removed_legacy_tools_package(filename):
     setup = workflow.split("- uses: android-actions/setup-android@", 1)[1].split("- ", 1)[0]
     assert "packages: ''" in setup
     assert "sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'" in workflow
+
+
+def test_dependabot_runs_checks_on_pr_without_duplicate_branch_build():
+    workflow = (ROOT / ".github/workflows/build.yml").read_text()
+    assert "  pull_request:" in workflow
+    assert "  push:\n    branches: ['**', '!dependabot/**']" in workflow
