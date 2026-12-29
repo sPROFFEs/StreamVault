@@ -805,3 +805,77 @@ def test_local_library_error_retry(discovery_page):
     expect(page.locator('#catalog-error')).not_to_be_visible()
     expect(page.locator('#no-results')).to_contain_text('Your library is empty')
     expect(page.locator('#catalog-search')).to_be_focused()
+
+
+def test_home_features_first_ready_category_without_replacing_focus(discovery_page):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/tmdb/trending/tv'] = [{'id': 42, 'name': 'Ready series'}]
+    ui.payloads['/api/tmdb/trending/movie'] = [ui.movie]
+    page.add_init_script("""
+        const nativeFetch = window.fetch.bind(window);
+        window.fetch = (url, options) => String(url).endsWith('/trending/movie')
+            ? new Promise(resolve => {
+                window.releaseMovies = () => resolve(nativeFetch(url, options));
+            }) : nativeFetch(url, options);
+    """)
+    page.goto('https://streamvault.test/portal')
+    expect(page.locator('#hero h1')).to_have_text('Ready series', timeout=2500)
+    action = page.locator('#hero .hero-actions a').first
+    action.focus()
+    page.evaluate('window.releaseMovies(); undefined')
+    expect(page.locator('#trending-movies-row .poster-card')).to_have_count(1)
+    expect(action).to_be_focused()
+    expect(action).to_have_attribute('href', '/media/42?type=tv')
+
+
+def test_home_defers_offscreen_genre_requests_until_nearby(discovery_page):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/tmdb/trending/movie'] = [ui.movie]
+    page.add_init_script("""document.addEventListener('DOMContentLoaded', () => {
+        const style = document.createElement('style');
+        style.textContent = '#genre-rows { margin-top: 250vh; min-height: 1px; }';
+        document.head.append(style);
+    });""")
+    page.goto('https://streamvault.test/portal')
+    expect(page.locator('#hero h1')).to_have_text('Example')
+    assert not any('with_genres=' in query for _, query in ui.calls)
+    page.locator('#genre-rows').scroll_into_view_if_needed()
+    expect(page.locator('#genre-action-row .poster-card')).to_have_count(1)
+    assert sum('with_genres=' in query for _, query in ui.calls) == 4
+    expect(page.locator('#hero .btn-secondary')).to_have_attribute('href', '/browse')
+
+
+def test_home_prioritizes_primary_rows_before_requesting_genres(discovery_page):
+    ui, page = discovery_page, discovery_page.page
+    page.add_init_script("""
+        const nativeFetch = window.fetch.bind(window);
+        window.fetch = (url, options) => {
+            if (String(url).includes('/trending/') || String(url).includes('vote_average.desc'))
+                return new Promise(() => {});
+            return nativeFetch(url, options);
+        };
+    """)
+    page.goto('https://streamvault.test/portal')
+    page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+    assert not any('with_genres=' in query for _, query in ui.calls)
+    expect(page.locator('#genre-action-row .poster-card')).to_have_count(1)
+
+
+def test_home_late_row_does_not_consume_outgoing_navigation(discovery_page):
+    ui, page = discovery_page, discovery_page.page
+    ui.payloads['/api/tmdb/trending/movie'] = [ui.movie]
+    ui.payloads['/api/tmdb/trending/tv'] = [{'id': 42, 'name': 'Late series'}]
+    page.add_init_script("""
+        const nativeFetch = window.fetch.bind(window);
+        window.fetch = (url, options) => String(url).endsWith('/trending/tv')
+            ? new Promise(resolve => {
+                window.releaseSeries = () => resolve(nativeFetch(url, options));
+            }) : nativeFetch(url, options);
+    """)
+    page.goto('https://streamvault.test/portal')
+    card = page.locator('#trending-movies-row .poster-card')
+    card.evaluate("link => link.addEventListener('click', event => event.preventDefault(), {once: true})")
+    card.click()
+    page.evaluate('window.releaseSeries(); undefined')
+    expect(page.locator('#trending-tv-row .poster-card')).to_have_count(1)
+    assert page.evaluate("JSON.parse(sessionStorage.getItem('sv_portal_return'))?.row") == 'trending-movies-row'

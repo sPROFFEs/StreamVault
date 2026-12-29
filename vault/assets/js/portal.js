@@ -8,6 +8,14 @@
     const visibleRow = key => prefs?.home_visibility?.[key] !== false;
     const railScrollBehavior = () => matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
     let activeRequest, heroSkeleton;
+    // Only consume navigation saved by the previous document. Late requests
+    // can still complete after a click has saved the next return location.
+    let returnTarget;
+    try {
+        const saved = JSON.parse(sessionStorage.getItem("sv_portal_return"));
+        sessionStorage.removeItem("sv_portal_return");
+        if (saved && Date.now() - saved.time <= 300000) returnTarget = saved;
+    } catch (_) {}
 
     async function fetchJSON(url, signal) {
         if (signal.aborted) return null;
@@ -86,7 +94,7 @@
                         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
                         ${text("View details", "Ver detalles")}
                     </a>
-                    <a class="btn btn-secondary" href="/media/${item.id}?type=${mt}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:18px;height:18px;"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>${text("More info", "Más información")}</a>
+                    <a class="btn btn-secondary" href="/browse">${text("Browse catalog", "Explorar catálogo")}</a>
                 </div>
             </div>
         `;
@@ -109,21 +117,31 @@
     }
 
     async function loadTrending(signal) {
-        const [movie, tv] = await Promise.all(['movie', 'tv'].map(async type => {
-            const data = await fetchJSON(`/api/tmdb/trending/${type}`, signal);
-            const items = (Array.isArray(data) ? data : data?.results || data?.items || []).map(item => ({...item, media_type: type}));
-            const row = type === 'movie' ? 'trending-movies' : 'trending-tv';
-            if (!signal.aborted) renderRail(row, items.slice(0, 18));
-            return {items, failed: data === null};
-        }));
-        if (signal.aborted) return;
+        let featured = false;
         const hero = $('#hero');
-        hero.classList.remove('home-skeleton');
-        hero.removeAttribute('role');
-        const featured = movie.items[0] || tv.items[0];
-        if (featured) renderHero(featured);
-        else renderHomeFeedback(movie.failed && tv.failed);
-        restoreFocus();
+        const reveal = () => {
+            hero.classList.remove('home-skeleton');
+            hero.removeAttribute('role');
+        };
+        const failures = await Promise.all(['movie', 'tv'].map(async type => {
+            const data = await fetchJSON(`/api/tmdb/trending/${type}`, signal);
+            if (signal.aborted) return;
+            const results = Array.isArray(data) ? data : data?.results || data?.items;
+            const items = Array.isArray(results) ? results.slice(0, 18).map(item => ({...item, media_type: type})) : [];
+            // Keep the first usable feature stable when the other category arrives.
+            if (!featured && items.length) {
+                featured = true;
+                reveal();
+                renderHero(items[0]);
+                restoreFocus();
+            }
+            renderRail(type === 'movie' ? 'trending-movies' : 'trending-tv', items);
+            return data === null;
+        }));
+        if (!signal.aborted && !featured) {
+            reveal();
+            renderHomeFeedback(failures.some(Boolean));
+        }
     }
 
     async function fetchRecommendations(item, signal) {
@@ -145,6 +163,20 @@
         { id: "crime", title: text("Crime & Mystery", "Crimen y misterio"), mediaType: "tv", genre: 80 },
         { id: "scifi", title: text("Science Fiction", "Ciencia ficción"), mediaType: "movie", genre: 878 },
     ];
+
+    function scheduleGenres(signal) {
+        const host = $("#genre-rows");
+        if (!host) return;
+        // A returning keyboard user may need a card below the current viewport.
+        if (!window.IntersectionObserver || returnTarget?.row?.startsWith("genre-")) return loadGenreRows(signal);
+        const observer = new IntersectionObserver(entries => {
+            if (signal.aborted || !entries.some(entry => entry.isIntersecting)) return;
+            observer.disconnect();
+            loadGenreRows(signal);
+        }, {rootMargin: "400px 0px"});
+        signal.addEventListener("abort", () => observer.disconnect(), {once: true});
+        observer.observe(host);
+    }
 
     async function loadGenreRows(signal) {
         const host = $("#genre-rows");
@@ -258,18 +290,16 @@
     }
 
     function restoreFocus() {
-        try {
-            const saved = JSON.parse(sessionStorage.getItem("sv_portal_return"));
-            if (!saved || Date.now() - saved.time > 300000) return;
-            const row = document.getElementById(saved.row);
-            const link = [...(row?.querySelectorAll('a') || [])].find(a => a.getAttribute('href') === saved.href);
-            if (!link || link.closest('[hidden]')) return;
-            requestAnimationFrame(() => {
-                if (!link.isConnected || document.activeElement !== document.body) return;
-                link.focus({ preventScroll: true }); window.scrollTo(0, saved.scroll);
-            });
-            sessionStorage.removeItem("sv_portal_return");
-        } catch (_) {}
+        const saved = returnTarget;
+        if (!saved) return;
+        const row = document.getElementById(saved.row);
+        const link = [...(row?.querySelectorAll('a') || [])].find(a => a.getAttribute('href') === saved.href);
+        if (!link || link.closest('[hidden]')) return;
+        returnTarget = null;
+        requestAnimationFrame(() => {
+            if (!link.isConnected || document.activeElement !== document.body) return;
+            link.focus({ preventScroll: true }); window.scrollTo(0, saved.scroll);
+        });
     }
 
     document.addEventListener("click", event => {
@@ -300,7 +330,13 @@
             placeholder.id = 'hero';
             $('#hero').replaceWith(placeholder);
         }
-        await Promise.all([loadTrending(signal), loadPersonalRows(signal), loadTopRated(signal), loadGenreRows(signal)]);
+        // Measure the genre section after the primary rows have taken up space.
+        // A slow provider must not block the rest of the catalog indefinitely.
+        const primary = Promise.allSettled([loadTrending(signal), loadPersonalRows(signal), loadTopRated(signal)]);
+        let deadline;
+        await Promise.race([primary, new Promise(resolve => { deadline = setTimeout(resolve, 1500); })]);
+        clearTimeout(deadline);
+        if (!signal.aborted) scheduleGenres(signal);
     }
 
     if (document.readyState === "loading") {
