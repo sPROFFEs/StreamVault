@@ -39,4 +39,5 @@
     <string name="open_browser">Abrir en navegador</string>
     <string name="diagnostics_privacy">Incluye dominios y versiones del navegador, no códigos de acceso, cookies, contraseñas ni URLs completas. No se envía nada automáticamente. Las sesiones y descargas del navegador son independientes de esta app.</string>
     <string name="auth_redirect_blocked">Se ha bloqueado una redirección automática externa. Abre Configuración → Diagnóstico de conexión para revisarla o continúa en el navegador.</string>
+    <string name="renderer_stopped">La página se cerró inesperadamente. Reintenta o abre tu biblioteca sin conexión.</string>
 </resources>

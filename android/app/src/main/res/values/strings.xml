@@ -38,4 +38,5 @@
     <string name="open_browser">Open in browser</string>
     <string name="diagnostics_privacy">Contains domains and browser versions, not sign-in codes, cookies, passwords or full URLs. Nothing is sent automatically. Browser sessions and device downloads are separate from this app.</string>
     <string name="auth_redirect_blocked">An external automatic redirect was blocked. Open Settings → Connection diagnostics to inspect it or continue in your browser.</string>
+    <string name="renderer_stopped">The page stopped unexpectedly. Retry or open your offline library.</string>
 </resources>

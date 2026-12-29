@@ -45,6 +45,25 @@ public class MainActivityTest {
         MessageBridge.listener = null;
     }
 
+    @Test public void rendererExitReplacesDeadViewAndWaitsForExplicitRetry() {
+        RuntimeEnvironment.getApplication().getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putString(MainActivity.KEY_ORIGIN, "https://watch.example.com/").commit();
+        try (ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).create()) {
+            MainActivity activity = controller.get();
+            WebView old = activity.findViewById(R.id.webview);
+            String url = "https://watch.example.com/media/7?type=movie";
+            old.getWebViewClient().onPageStarted(old, url, null);
+            assertTrue(old.getWebViewClient().onRenderProcessGone(old, null));
+            assertNull(old.getParent());
+            WebView replacement = activity.findViewById(R.id.webview);
+            assertNotSame(old, replacement);
+            assertEquals(android.view.View.VISIBLE, activity.findViewById(R.id.connection_error).getVisibility());
+            assertNotEquals(url, replacement.getUrl());
+            activity.findViewById(R.id.btn_retry).performClick();
+            assertEquals(url, replacement.getUrl());
+        }
+    }
+
     @Test public void savingDomainStartsMainWithAPathlessBridgeOrigin() {
         try (ActivityController<SetupActivity> setup = Robolectric.buildActivity(SetupActivity.class,
                 new Intent().putExtra(SetupActivity.EXTRA_FIRST_RUN, true)).create()) {

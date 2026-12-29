@@ -25,6 +25,7 @@ import android.view.WindowInsetsController;
 import android.webkit.CookieManager;
 import android.webkit.ConsoleMessage;
 import android.webkit.JsResult;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -60,6 +61,7 @@ public final class MainActivity extends Activity {
     private String server = "";
     private String failedUrl;
     private boolean backPending;
+    private boolean rendererLost;
     private String lastUrl;
     private boolean discardHistory;
     private boolean authenticating = true;
@@ -70,7 +72,7 @@ public final class MainActivity extends Activity {
     private AppUpdater updater;
     private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(Network network) {
-            handler.post(() -> { if (failedUrl != null && !server.isEmpty() && !isFinishing()) retry(); });
+            handler.post(() -> { if (failedUrl != null && !rendererLost && !server.isEmpty() && !isFinishing()) retry(); });
         }
     };
     private View fullscreen;
@@ -190,6 +192,27 @@ public final class MainActivity extends Activity {
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                if (view != webView) return true;
+                // The old instance is unusable, including its navigation and fullscreen callbacks.
+                FrameLayout container = findViewById(R.id.webview_container);
+                container.removeView(view);
+                view.destroy();
+                fullscreenCallback = null;
+                backPending = false;
+                discardHistory = false;
+                rendererLost = true;
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                webView = new WebView(MainActivity.this);
+                webView.setId(R.id.webview);
+                container.addView(webView);
+                configureWebView();
+                // Wait for Retry or Offline to avoid repeatedly loading a crashing page.
+                showError(server, getString(R.string.renderer_stopped));
+                return true;
+            }
+
+            @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 return frontend.intercept(request.getUrl(), request.getMethod(), request.isForMainFrame());
             }
@@ -220,6 +243,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                rendererLost = false;
                 diagnostics.add("load started", url, 0);
                 if (ServerUrl.isAccessPage(server, url)) authenticating = true;
                 if (ServerUrl.sameOrigin(server, url)) lastUrl = url;
