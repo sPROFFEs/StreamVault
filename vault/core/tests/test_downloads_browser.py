@@ -97,6 +97,14 @@ def test_downloads_page_loads_and_recovers(compatibility):
             if compatibility == "recent":
                 recent = page.locator('#recent-list').get_by_role('link', name='View file')
                 expect(recent).to_be_visible()
+                page.wait_for_function("!state.jobsLoading && !state.filesLoading")
+                assert len(library_queries) == 1
+                page.evaluate("""async () => {
+                    Object.values(state.torrentJobs)[0].status = 'downloading';
+                    await loadJobs();
+                    await loadJobs();
+                }""")
+                assert len(library_queries) == 2  # Refresh only on the completion transition.
                 recent.click()
                 expect(page.locator('#clear-download-job')).to_be_visible()
                 assert parse_qs(library_queries[-1])['job'] == ['00000000-0000-4000-8000-000000000001']

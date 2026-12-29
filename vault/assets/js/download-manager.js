@@ -222,8 +222,7 @@ function connectDownloadUpdates() {
             try {
                 const event = JSON.parse(evt.data);
                 if (event.type === "download_complete" || event.type === "library_updated") {
-                    loadFiles();
-                    loadJobs();
+                    void refresh();
                 }
             } catch (_) {}
         };
@@ -241,7 +240,7 @@ function ensurePolling() {
 }
 
 async function refresh() {
-    await Promise.all([loadJobs(), loadFiles()]);
+    await Promise.all([loadJobs({libraryRequested: true}), loadFiles()]);
 }
 
 async function fetchDownloadJson(url, controller = new AbortController()) {
@@ -260,7 +259,7 @@ async function fetchDownloadJson(url, controller = new AbortController()) {
 // ------------------------------------------------------------------ //
 // Load jobs (active + recent)                                        //
 // ------------------------------------------------------------------ //
-async function loadJobs() {
+async function loadJobs({libraryRequested = false} = {}) {
     if (state.jobsLoading) return;
     state.jobsLoading = true;
     try {
@@ -283,7 +282,7 @@ async function loadJobs() {
         renderActive();
         renderRecent();
         if (el.activeStatus) el.activeStatus.hidden = true;
-        if (completed) await loadFiles();
+        if (completed && !libraryRequested) await loadFiles();
     } catch (e) {
         if (e.name !== "AbortError") {
             if (el.activeStatus) {
